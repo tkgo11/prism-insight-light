@@ -895,6 +895,17 @@ class TradeDispatcher:
         return None
 
     def _submission_source_block(self, signal: SignalMessage) -> DispatchResult | None:
+        if self.trading_mode != "demo" and not self.dry_run and signal.signal_type == "BUY":
+            requests_stop = signal.stop_loss is not None and signal.stop_loss > 0
+            uses_trailing_stop = (
+                not signal.manual_ticket and self.signal_trailing_stop_config is not None
+                and isinstance(self._resolve_strategy(signal), SignalTrailingStopStrategy)
+            )
+            if requests_stop or uses_trailing_stop:
+                return DispatchResult(
+                    "rejected", "BUY with a stop requires verified automatic stop execution",
+                    signal.signal_type, signal.market,
+                )
         if signal.manual_ticket and self.trading_mode == "real" and not self.dry_run and not webui_live_trading_enabled():
             return DispatchResult(
                 "rejected", "WebUI live trading is disabled; a new armed manual ticket is required",

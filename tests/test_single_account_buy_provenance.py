@@ -67,7 +67,7 @@ async def test_single_buy_pins_canonical_account_before_claim_and_broker(
     dispatcher.stop_loss_tracker = StopLossTracker(tmp_path / "stops.json")
     signal = parse_signal_payload({
         "signal_id": "single-pin", "type": "BUY", "market": market,
-        "ticker": ticker, "price": 100, "stop_loss": 85,
+        "ticker": ticker, "price": 100, **({"stop_loss": 85} if mode == "demo" else {}),
     })
     selector_key = dispatcher._single_account_execution_selector(signal)
     expected_identity, _ = execution_identities(signal.raw, selector_key)

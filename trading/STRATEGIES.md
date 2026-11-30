@@ -149,13 +149,13 @@ Use it when BUY signals should keep the legacy path but all SELL signals should 
 ### Kid-friendly example
 
 You tell the bot, "If this stock falls to 180, sell it there."
-When a SELL signal arrives with `stop_loss: 180`, the bot sends the sell order with 180 as the limit price.
+In demo mode, an eligible SELL signal with `stop_loss: 180` uses 180 as the limit price.
 
 ### What it does
 
 - It only handles **SELL** signals.
 - It prefers `stop_loss` over `price` for the sell limit price.
-- **Automated watcher exception:** a stop-loss SELL with the watcher-generated stable `stop_loss_{market}_{ticker}_{20-hex}` identity and `stop_loss` reason is submitted as a **market order** through the broker market-order path (bypassing optional signal strategies). This avoids leaving an emergency exit as an unfilled limit. Ordinary publisher SELLs retain their configured limit semantics; the ID format is not an authentication mechanism.
+- **Demo watcher exception:** a stop-loss SELL with the watcher-generated stable `stop_loss_{market}_{ticker}_{20-hex}` identity and `stop_loss` reason is submitted as a **market order** through the broker market-order path (bypassing optional signal strategies). This avoids leaving an emergency exit as an unfilled limit. Ordinary publisher SELLs retain their configured limit semantics; the ID format is not an authentication mechanism.
 - For US stop-loss SELL signals where `price` has already moved below `stop_loss`, it uses the lower signal `price` so the KIS limit order is marketable instead of waiting for a recovery.
 - If `stop_loss` is missing and `fallback_to_signal_price` is `true`, it uses the signal `price` instead.
 - If neither usable price exists, it rejects the strategy execution instead of sending an unpriced sell.
@@ -522,7 +522,7 @@ Use this when news, market stress, or another event should temporarily stop new 
 
 ### In one sentence
 
-`stop_loss_watcher` records the `stop_loss` set during a successful BUY signal and periodically inspects the real-time market price during regular trading hours, automatically dispatching a SELL order when the market price touches or drops below the stop-loss price without waiting for an external SELL signal.
+The watcher can trigger an automatic SELL in demo mode after account and position checks. Real-mode automatic stop SELLs require verified cross-channel broker execution. Until that requirement is met, the dispatcher also rejects real-mode BUYs with a positive `stop_loss` or an automatic trailing-stop strategy before queueing or submission, including during replay.
 
 ### What it does
 

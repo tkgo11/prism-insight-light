@@ -121,3 +121,37 @@ async def test_bracket_full_exit_reason_cannot_bypass_crossed_stop(monkeypatch, 
     else:
         assert result.status in ('executed', 'acknowledged')
         assert calls == [ticker]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("market,ticker", [("KR", "005930"), ("US", "AAPL")])
+@pytest.mark.parametrize("multi_account", [False, True])
+@pytest.mark.parametrize("queued", [False, True])
+@pytest.mark.parametrize("trailing", [False, True])
+async def test_real_buy_requiring_automatic_stop_is_rejected_before_routing(
+    monkeypatch, market, ticker, multi_account, queued, trailing,
+):
+    dispatcher = TradeDispatcher(
+        trading_mode="real", fresh_quote_enabled=False,
+        strategy_config={"name": "signal_trailing_stop" if trailing else ""},
+    )
+    dispatcher.multi_account_enabled = multi_account
+    payload = {"type": "BUY", "ticker": ticker, "market": market, "price": 100}
+    if not trailing:
+        payload["stop_loss"] = 85
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("BUY requiring an unavailable stop reached order routing")
+
+    monkeypatch.setattr(dispatcher, "_dispatch_serialized", forbidden)
+    monkeypatch.setattr(dispatcher.multi_account_dispatcher, "dispatch", forbidden)
+    if queued:
+        from trading.off_hours_queue import QUEUE_CONTEXT_KEY
+
+        payload[QUEUE_CONTEXT_KEY] = {"trading_mode": "real", "multi_account": multi_account}
+        result = await dispatcher.execute_queued_signal(payload)
+    else:
+        result = await dispatcher.dispatch(parse_signal_payload(payload))
+
+    assert result.status == "rejected"
+    assert "verified automatic stop" in result.message
