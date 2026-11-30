@@ -40,6 +40,5 @@ for family in (socket.AF_INET, socket.AF_INET6):
         raise RuntimeError('offline guard did not deny IP socket')
 print('OFFLINE_SECCOMP_ACTIVE: IPv4/IPv6/packet sockets denied, inherited by subprocesses', flush=True)
 os.environ['SIGNAL_FRESH_QUOTE_ENABLED'] = 'false'
-sys.path.insert(0, os.getcwd())
-import pytest
-raise SystemExit(pytest.main(sys.argv[1:]))
+# The exec inherits the filter and starts pytest with the repository on sys.path.
+os.execv(sys.executable, [sys.executable, "-m", "pytest", *sys.argv[1:]])
