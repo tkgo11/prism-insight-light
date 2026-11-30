@@ -430,6 +430,54 @@ def test_url_fetch_preserves_ambiguous_order_response_without_replaying(
     assert refreshes == []
 
 
+@pytest.mark.parametrize("status_code", [200, 422])
+@pytest.mark.parametrize("order_output", [
+    {"output": [{"ODNO": "00001234"}]},
+    {"output": {"nested": {"ODNO": "00001234"}}},
+    {"output": []},
+    {"output": "unexpected"},
+    {"Output": {"ODNO": "00001234"}},
+    {"output1": [{"ODNO": "00001234"}]},
+    {"broker_details": {"ODNO": "00001234"}},
+    {"msg1": {"ODNO": "00001234"}},
+    {"ODNO": "00001234"},
+    '"output":{"ODNO":"00001234"},"output":{}',
+    '"rt_cd":"0","rt_cd":"1"',
+])
+@pytest.mark.parametrize("error_code", ["EGW00201", "EGW00123"])
+def test_order_post_does_not_replay_with_ambiguous_output(
+    monkeypatch, status_code, order_output, error_code,
+):
+    calls = []
+    refreshes = []
+    sleeps = []
+    payload = {"rt_cd": "1", "msg_cd": error_code, "msg1": "request refused"}
+    if isinstance(order_output, str):
+        import json
+
+        payload = json.dumps(payload)[:-1] + "," + order_output + "}"
+    else:
+        payload.update(order_output)
+
+    def fake_post(*args, **kwargs):
+        calls.append(True)
+        return _FakeResponse(status_code, payload)
+
+    monkeypatch.setattr(ka, "getTREnv", lambda: type("Env", (), {"my_url": "https://example.com"})())
+    monkeypatch.setattr(ka, "_getBaseHeader", lambda: {})
+    monkeypatch.setattr(ka, "isPaperTrading", lambda: False)
+    monkeypatch.setattr(ka, "KIS_RATE_LIMIT_RETRY_ATTEMPTS", 2)
+    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda: refreshes.append(True))
+    monkeypatch.setattr(ka.time, "sleep", lambda _: sleeps.append(True))
+    monkeypatch.setattr(ka.requests, "post", fake_post)
+
+    response = ka._url_fetch("/uapi/test", "TTTC0012U", "", {}, postFlag=True)
+
+    assert rejection_is_ambiguous(response)
+    assert calls == [True]
+    assert refreshes == []
+    assert sleeps == []
+
 def test_order_post_does_not_follow_redirects(monkeypatch):
     options = []
 

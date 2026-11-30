@@ -1497,24 +1497,39 @@ def getTREnv():
 
 
 def _has_proven_order_rejection(payload: dict[str, Any]) -> bool:
-    if payload.get("rt_cd") != "1" or not isinstance(payload.get("msg_cd"), str):
+    if (payload.get("rt_cd") != "1" or not isinstance(payload.get("msg_cd"), str)
+            or not isinstance(payload.get("msg1"), str)):
         return False
-    receipt_fields = {"odno", "order_no", "order_id", "rsvn_ord_seq"}
-    return not any(
-        key.casefold() in receipt_fields and value not in (None, "")
-        for row in (payload, payload.get("output"))
-        if isinstance(row, dict)
-        for key, value in row.items()
-    )
+    # An unexpected field or nonempty order output can carry receipt data.
+    # Preserve the attempt for reconciliation instead of replaying it.
+    if payload.keys() - {"rt_cd", "msg_cd", "msg1", "output"}:
+        return False
+    output = payload.get("output")
+    return output is None or (isinstance(output, dict) and not output)
+
+
+def _decode_unique_json(raw: str) -> Any:
+    def unique_object(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("Duplicate key in KIS response")
+            result[key] = value
+        return result
+
+    try:
+        return json.loads(raw, object_pairs_hook=unique_object)
+    except (TypeError, ValueError):
+        return None
 
 
 # Common function for processing API call responses
 class APIResp:
-    def __init__(self, resp):
+    def __init__(self, resp, *, strict_json=False):
         self._rescode = resp.status_code
         self._resp = resp
         self._header = self._setHeader()
-        self._body = self._setBody()
+        self._body = self._setBody(strict_json=strict_json)
         self._err_code = getattr(self._body, "msg_cd", "")
         self._err_message = getattr(self._body, "msg1", "")
         self._proven_rejection = _has_proven_order_rejection(self._body._asdict())
@@ -1535,8 +1550,8 @@ class APIResp:
 
         return _th_(**fld)
 
-    def _setBody(self):
-        payload = self._resp.json()
+    def _setBody(self, *, strict_json):
+        payload = _decode_unique_json(self._resp.text) if strict_json else self._resp.json()
         if not isinstance(payload, dict):
             payload = {}
         _tb_ = namedtuple("body", payload.keys())
@@ -1593,10 +1608,7 @@ class APIRespError(APIResp):
         self._body = None
         self._error_code = str(status_code)
         self._error_message = error_text
-        try:
-            payload = json.loads(error_text) if isinstance(error_text, str) else {}
-        except json.JSONDecodeError:
-            payload = {}
+        payload = _decode_unique_json(error_text)
         self._proven_rejection = False
         if isinstance(payload, dict):
             self._error_code = str(payload.get("msg_cd") or payload.get("code") or status_code)
@@ -1732,7 +1744,10 @@ def _url_fetch(
     rate_limit_attempt = 1
     while rate_limit_attempt <= attempts:
         res = _request_once(url, headers, params, postFlag=postFlag)
-        response = APIResp(res) if res.status_code == 200 else APIRespError(res.status_code, res.text)
+        if res.status_code == 200:
+            response = APIResp(res, strict_json=postFlag)
+        else:
+            response = APIRespError(res.status_code, res.text)
 
         if response.isOK():
             if _DEBUG:
