@@ -59,3 +59,20 @@ accepted PRISM trading-safety behavior, stop-loss guarantees, fail-closed order
 handling, demo/dry-run defaults, secrecy controls, and required approvals.
 No skill or dependency update authorizes live trades, trading deployments, or
 automatically merging finance-related changes.
+
+## Independent audit and maintenance checkpoints
+
+Treat the frozen audit inventory as specific to both the PR HEAD and its base
+commit. If either changes, suspend the old freeze, preserve its historical
+evidence, and require fresh exact-HEAD CI and a rebuilt inventory before starting
+a new audit. Never transfer a prior PASS to a different commit pair.
+
+Reading code, aggregate CI, or a repair author's report alone is not independent
+audit evidence. Require authenticated, isolated execution and fresh review and
+execution identifiers for the relevant round. Offline fixtures do not establish
+broker-side order attribution, reconciliation, or atomic reservation guarantees.
+
+Keep coordination checkpoints separate from trading-code changes. A released
+lock and a ref reread alone do not establish an atomic compare-and-swap guarantee;
+if the backend cannot establish that guarantee, do not advance the shared state
+ref. Preserve all existing safety fences and mandatory merge conditions.
