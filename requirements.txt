@@ -1,4 +1,4 @@
-cryptography>=50.0.0,<51.0.0
+cryptography>=51.0.0,<51.1.0
 google-cloud-pubsub>=2.18.0
 holidays~=0.68
 pandas-market-calendars>=4.0.0
