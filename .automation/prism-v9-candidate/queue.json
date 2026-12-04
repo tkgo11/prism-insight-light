@@ -1,0 +1,18 @@
+{
+  "upstream_head": "e5f3955b4f308cab9cc5b5b9cfe5a7e1aa4be47c",
+  "source_state": "6198f1d890a411c58852c3b6b274d874ad42da06",
+  "checkpoints": [
+    {
+      "id": "replay-001",
+      "source_blob": "6e0bc5f1751977c9b9bebb7ea97f10543e7157e9",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
+      "note": "Isolated prototype; engine TAP spec still references original state-tree path. No certification.",
+      "next": "Run regression with trusted offline Node executor; review history callers and checkpoint allowlist."
+    }
+  ]
+}

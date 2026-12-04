@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {validateArtifact,specDigest} from '../evidence-artifact.mjs';
+const head='a'.repeat(40),base='b'.repeat(40),stdout=head+'\n';
+const expected={head_sha:head,base_sha:base,round:'R1',spec_sha256:specDigest('git-head-v1')};
+const a={...expected,schema_version:1,spec_id:'git-head-v1',argv:['git','rev-parse','HEAD'],execution_id:'exec-1',run_id:'run-1',producer:'fixture',exit_code:0,stdout,stdout_sha256:createHash('sha256').update(stdout).digest('hex')};
+test('rejects replay in identical scope even with a different run ID',()=>{assert.throws(()=>validateArtifact({...a,run_id:'run-2'},expected,[a]),/execution ID reused/);});
+test('rejects cross-round replay and malformed history',()=>{assert.throws(()=>validateArtifact(a,expected,[{...a,round:'R2'}]),/execution ID reused/);assert.throws(()=>validateArtifact(a,expected,[null]),/invalid execution history/);});
+test('fresh ID remains untrusted',()=>{assert.equal(validateArtifact({...a,execution_id:'exec-2'},expected,[a]).certification,'NOT_GRANTED');});
