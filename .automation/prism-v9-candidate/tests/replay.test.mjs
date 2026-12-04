@@ -8,3 +8,5 @@ const a={...expected,schema_version:1,spec_id:'git-head-v1',argv:['git','rev-par
 test('rejects replay in identical scope even with a different run ID',()=>{assert.throws(()=>validateArtifact({...a,run_id:'run-2'},expected,[a]),/execution ID reused/);});
 test('rejects cross-round replay and malformed history',()=>{assert.throws(()=>validateArtifact(a,expected,[{...a,round:'R2'}]),/execution ID reused/);assert.throws(()=>validateArtifact(a,expected,[null]),/invalid execution history/);});
 test('fresh ID remains untrusted',()=>{assert.equal(validateArtifact({...a,execution_id:'exec-2'},expected,[a]).certification,'NOT_GRANTED');});
+
+test('rejects sparse execution history instead of silently skipping missing entries',()=>{assert.throws(()=>validateArtifact(a,expected,new Array(1)),/invalid execution history/);});

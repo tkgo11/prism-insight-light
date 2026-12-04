@@ -30,7 +30,10 @@ export function validateArtifact(artifact, expected, history=[]) {
   if(!Array.isArray(artifact.argv) || JSON.stringify(artifact.argv)!==JSON.stringify(spec.argv)) fail('command not allowlisted');
   if(!expected || !sha1(expected.head_sha) || !sha1(expected.base_sha) || artifact.head_sha!==expected.head_sha || artifact.base_sha!==expected.base_sha || !['R1','R2','F1','F2'].includes(artifact.round) || artifact.round!==expected.round) fail('artifact scope mismatch');
   if(!nonempty(artifact.execution_id) || !nonempty(artifact.run_id) || !nonempty(artifact.producer) || !Array.isArray(history)) fail('missing provenance');
-  if(history.some(x=>!x || typeof x!=='object' || !nonempty(x.execution_id))) fail('invalid execution history');
+  for(let i=0;i<history.length;i++) {
+    const x=history[i];
+    if(!Object.hasOwn(history,i)||!x||typeof x!=='object'||!nonempty(x.execution_id)) fail('invalid execution history');
+  }
   if(history.some(x=>x.execution_id===artifact.execution_id)) fail('execution ID reused');
   if(artifact.exit_code!==0 || typeof artifact.stdout!=='string' || Buffer.byteLength(artifact.stdout,'utf8')>1048576 || !sha256(artifact.stdout_sha256) || digest(artifact.stdout)!==artifact.stdout_sha256) fail('invalid captured output or digest');
   if(spec.kind==='head' && artifact.stdout!==`${expected.head_sha}\n`) fail('unexpected checkout output');

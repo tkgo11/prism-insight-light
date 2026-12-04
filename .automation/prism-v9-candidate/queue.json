@@ -25,6 +25,18 @@
       "test": "node --test .automation/prism-v9-candidate/tests/checkpoint-tree.test.mjs",
       "note": "Restrict checkpoint paths to latest-run and flat JSON runs/manifests; original state unchanged. Prior candidate CI 3912 pytest passed; Node regressions not executed.",
       "next": "Verify Node regressions and review compatibility with actual checkpoint producers."
+    },
+    {
+      "id": "replay-sparse-history-003",
+      "status": "UNTESTED",
+      "parent": "c3db4e2ec18490198fee839ea0c9deb397cd8c70",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
+      "note": "Array.some skips sparse slots; reject missing history entries explicitly. Prior CI 47364582447: 3912 pytest passed, Windows success; Node suite not run.",
+      "next": "Authenticate complete history and execute Node regression suite."
     }
   ]
 }
