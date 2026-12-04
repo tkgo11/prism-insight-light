@@ -13,6 +13,18 @@
       "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
       "note": "Isolated prototype; engine TAP spec still references original state-tree path. No certification.",
       "next": "Run regression with trusted offline Node executor; review history callers and checkpoint allowlist."
+    },
+    {
+      "id": "checkpoint-allowlist-002",
+      "source_blob": "c149432eeb5fe8d6d1d67e3cfda78eb02049f9ce",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/checkpoint-tree.mjs",
+        ".automation/prism-v9-candidate/tests/checkpoint-tree.test.mjs"
+      ],
+      "test": "node --test .automation/prism-v9-candidate/tests/checkpoint-tree.test.mjs",
+      "note": "Restrict checkpoint paths to latest-run and flat JSON runs/manifests; original state unchanged. Prior candidate CI 3912 pytest passed; Node regressions not executed.",
+      "next": "Verify Node regressions and review compatibility with actual checkpoint producers."
     }
   ]
 }
