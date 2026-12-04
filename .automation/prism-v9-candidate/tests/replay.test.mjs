@@ -10,3 +10,5 @@ test('rejects cross-round replay and malformed history',()=>{assert.throws(()=>v
 test('fresh ID remains untrusted',()=>{assert.equal(validateArtifact({...a,execution_id:'exec-2'},expected,[a]).certification,'NOT_GRANTED');});
 
 test('rejects sparse execution history instead of silently skipping missing entries',()=>{assert.throws(()=>validateArtifact(a,expected,new Array(1)),/invalid execution history/);});
+
+test('rejects duplicate historical execution IDs even for a fresh artifact',()=>{assert.throws(()=>validateArtifact({...a,execution_id:'exec-2'},expected,[a,{...a,run_id:'run-3'}]),/duplicate execution IDs in history/);});

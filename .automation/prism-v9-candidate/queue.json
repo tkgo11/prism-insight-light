@@ -37,6 +37,18 @@
       "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
       "note": "Array.some skips sparse slots; reject missing history entries explicitly. Prior CI 47364582447: 3912 pytest passed, Windows success; Node suite not run.",
       "next": "Authenticate complete history and execute Node regression suite."
+    },
+    {
+      "id": "replay-duplicate-history-004",
+      "parent": "ea9712c06ce564f74ec69e6750d302c112b164fd",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
+      "note": "Reject already inconsistent history even when incoming execution ID is fresh. Prior push CI 47375845671 both jobs success; Node execution not established.",
+      "next": "Authenticate history and run Node suite."
     }
   ]
 }
