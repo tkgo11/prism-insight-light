@@ -61,6 +61,17 @@
       "test": "pytest -q tests/test_fastapi_telemetry_compat.py",
       "note": "Prior CI 47386768250: 110 failed, 3802 passed; Windows passed. FastAPI unchanged, telemetry API/SDK moved from 1.45.3 to 1.46.0. Candidate cap requires CI confirmation.",
       "next": "Verify full pytest CI and then execute pending Node regressions."
+    },
+    {
+      "id": "node-offline-pytest-006",
+      "parent": "575ce27701314ea509ee9a694db660a822e2885c",
+      "status": "UNTESTED",
+      "paths": [
+        "tests/test_candidate_node_regressions.py"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Connect existing replay and checkpoint Node test files to inherited Linux seccomp pytest; missing tools fail on GitHub Actions. No workflow, trading or original state changes. Telemetry cap CI 47488363278 was in progress at review.",
+      "next": "Read exact-head CI logs; verify both Node suites and telemetry regression. Investigate any failure before unrelated patches."
     }
   ]
 }
