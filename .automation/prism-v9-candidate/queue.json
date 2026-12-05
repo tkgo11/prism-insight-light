@@ -49,6 +49,18 @@
       "test": "node --test .automation/prism-v9-candidate/tests/replay.test.mjs",
       "note": "Reject already inconsistent history even when incoming execution ID is fresh. Prior push CI 47375845671 both jobs success; Node execution not established.",
       "next": "Authenticate history and run Node suite."
+    },
+    {
+      "id": "telemetry-compat-005",
+      "parent": "5d413e1a910879310255ca3e7ad5c47bf25fbea3",
+      "status": "UNTESTED",
+      "paths": [
+        "requirements.txt",
+        "tests/test_fastapi_telemetry_compat.py"
+      ],
+      "test": "pytest -q tests/test_fastapi_telemetry_compat.py",
+      "note": "Prior CI 47386768250: 110 failed, 3802 passed; Windows passed. FastAPI unchanged, telemetry API/SDK moved from 1.45.3 to 1.46.0. Candidate cap requires CI confirmation.",
+      "next": "Verify full pytest CI and then execute pending Node regressions."
     }
   ]
 }
