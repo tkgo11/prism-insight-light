@@ -96,6 +96,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Require own artifact fields rather than inherited values; prior exact-head CI 47493733406 passed. No provenance certification.",
       "next": "Check exact-head CI; examine expected scope field ownership."
+    },
+    {
+      "id": "expected-own-scope-009",
+      "parent": "7af07fdd7f75578f8f23ae933dde32254c00a144",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Reject inherited expected scope fields. Prior CI 47503777483 passed; new regression pending CI.",
+      "next": "Check exact-head CI and inspect argv serialization bypass."
     }
   ]
 }
