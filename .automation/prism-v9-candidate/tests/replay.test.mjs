@@ -14,3 +14,5 @@ test('rejects sparse execution history instead of silently skipping missing entr
 test('rejects duplicate historical execution IDs even for a fresh artifact',()=>{assert.throws(()=>validateArtifact({...a,execution_id:'exec-2'},expected,[a,{...a,run_id:'run-3'}]),/duplicate execution IDs in history/);});
 
 test('rejects inherited execution IDs in historical records',()=>{const inherited=Object.create({execution_id:'exec-1'});assert.throws(()=>validateArtifact({...a,execution_id:'exec-2'},expected,[inherited]),/invalid execution history/);});
+
+test('rejects inherited artifact fields even when values match expected scope',()=>{for(const key of ["schema_version","spec_id","spec_sha256","argv","head_sha","base_sha","round","execution_id","run_id","producer","exit_code","stdout","stdout_sha256"]){const own={...a};delete own[key];const inherited=Object.assign(Object.create({[key]:a[key]}),own);assert.throws(()=>validateArtifact(inherited,expected),/missing own artifact fields/);}});

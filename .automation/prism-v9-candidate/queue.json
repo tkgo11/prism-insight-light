@@ -84,6 +84,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Reject inherited execution IDs in history; own properties required. Previous CI 47488552556 success; no provenance certification.",
       "next": "Check exact-head CI and strengthen artifact field binding."
+    },
+    {
+      "id": "artifact-own-fields-008",
+      "parent": "95220140c2c29552dfd6001af1090d35e69b74a8",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Require own artifact fields rather than inherited values; prior exact-head CI 47493733406 passed. No provenance certification.",
+      "next": "Check exact-head CI; examine expected scope field ownership."
     }
   ]
 }

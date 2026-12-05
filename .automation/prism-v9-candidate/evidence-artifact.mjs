@@ -24,6 +24,7 @@ function fail(message){throw Error(message);}
 export function specDigest(id) { if(!Object.hasOwn(specs,id)) fail('unknown spec'); return digest(JSON.stringify({id,argv:specs[id].argv,kind:specs[id].kind,tests:specs[id].kind==='tap'?TESTS:[]})); }
 // Specs live in this source file, not in artifact input; no arbitrary command is executed.
 export function validateArtifact(artifact, expected, history=[]) {
+  if(!artifact || typeof artifact!=='object' || !["schema_version","spec_id","spec_sha256","argv","head_sha","base_sha","round","execution_id","run_id","producer","exit_code","stdout","stdout_sha256"].every(key=>Object.hasOwn(artifact,key))) fail('missing own artifact fields');
   if(!artifact || artifact.schema_version!==1 || !Object.hasOwn(specs,artifact.spec_id)) fail('unknown artifact schema or command spec');
   const spec=specs[artifact.spec_id];
   if (!sha256(expected?.spec_sha256) || expected.spec_sha256!==specDigest(artifact.spec_id) || artifact.spec_sha256!==expected.spec_sha256) fail('command spec pin mismatch');
