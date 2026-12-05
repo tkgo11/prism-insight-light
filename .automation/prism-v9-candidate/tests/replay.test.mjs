@@ -12,3 +12,5 @@ test('fresh ID remains untrusted',()=>{assert.equal(validateArtifact({...a,execu
 test('rejects sparse execution history instead of silently skipping missing entries',()=>{assert.throws(()=>validateArtifact(a,expected,new Array(1)),/invalid execution history/);});
 
 test('rejects duplicate historical execution IDs even for a fresh artifact',()=>{assert.throws(()=>validateArtifact({...a,execution_id:'exec-2'},expected,[a,{...a,run_id:'run-3'}]),/duplicate execution IDs in history/);});
+
+test('rejects inherited execution IDs in historical records',()=>{const inherited=Object.create({execution_id:'exec-1'});assert.throws(()=>validateArtifact({...a,execution_id:'exec-2'},expected,[inherited]),/invalid execution history/);});

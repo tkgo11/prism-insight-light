@@ -32,7 +32,7 @@ export function validateArtifact(artifact, expected, history=[]) {
   if(!nonempty(artifact.execution_id) || !nonempty(artifact.run_id) || !nonempty(artifact.producer) || !Array.isArray(history)) fail('missing provenance');
   for(let i=0;i<history.length;i++) {
     const x=history[i];
-    if(!Object.hasOwn(history,i)||!x||typeof x!=='object'||!nonempty(x.execution_id)) fail('invalid execution history');
+    if(!Object.hasOwn(history,i)||!x||typeof x!=='object'||!Object.hasOwn(x,'execution_id')||!nonempty(x.execution_id)) fail('invalid execution history');
   }
   if(history.some(x=>x.execution_id===artifact.execution_id)) fail('execution ID reused');
   if(new Set(history.map(x=>x.execution_id)).size!==history.length) fail('duplicate execution IDs in history');

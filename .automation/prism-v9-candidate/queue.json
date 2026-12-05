@@ -72,6 +72,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Connect existing replay and checkpoint Node test files to inherited Linux seccomp pytest; missing tools fail on GitHub Actions. No workflow, trading or original state changes. Telemetry cap CI 47488363278 was in progress at review.",
       "next": "Read exact-head CI logs; verify both Node suites and telemetry regression. Investigate any failure before unrelated patches."
+    },
+    {
+      "id": "replay-own-history-id-007",
+      "parent": "cf9b1e5aeb297041fa3f17258132fa7e8230cb2b",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Reject inherited execution IDs in history; own properties required. Previous CI 47488552556 success; no provenance certification.",
+      "next": "Check exact-head CI and strengthen artifact field binding."
     }
   ]
 }
