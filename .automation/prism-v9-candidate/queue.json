@@ -108,6 +108,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Reject inherited expected scope fields. Prior CI 47503777483 passed; new regression pending CI.",
       "next": "Check exact-head CI and inspect argv serialization bypass."
+    },
+    {
+      "id": "argv-own-values-010",
+      "parent": "220e1d78fe4a70cee4a14751520cbac361ae9e60",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Compare actual own data entries rather than JSON serialization; reject holes and accessors.",
+      "next": "Check exact-head CI; inspect artifact spec ID coercion."
     }
   ]
 }

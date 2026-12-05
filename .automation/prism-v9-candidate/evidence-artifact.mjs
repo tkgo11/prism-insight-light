@@ -29,7 +29,7 @@ export function validateArtifact(artifact, expected, history=[]) {
   if(!expected || typeof expected!=='object' || !['head_sha','base_sha','round','spec_sha256'].every(key=>Object.hasOwn(expected,key))) fail('missing own expected scope fields');
   const spec=specs[artifact.spec_id];
   if (!sha256(expected?.spec_sha256) || expected.spec_sha256!==specDigest(artifact.spec_id) || artifact.spec_sha256!==expected.spec_sha256) fail('command spec pin mismatch');
-  if(!Array.isArray(artifact.argv) || JSON.stringify(artifact.argv)!==JSON.stringify(spec.argv)) fail('command not allowlisted');
+  if(!Array.isArray(artifact.argv) || artifact.argv.length!==spec.argv.length || !spec.argv.every((arg,i)=>Object.hasOwn(artifact.argv,i) && Object.getOwnPropertyDescriptor(artifact.argv,i)?.value===arg)) fail('command not allowlisted');
   if(!expected || !sha1(expected.head_sha) || !sha1(expected.base_sha) || artifact.head_sha!==expected.head_sha || artifact.base_sha!==expected.base_sha || !['R1','R2','F1','F2'].includes(artifact.round) || artifact.round!==expected.round) fail('artifact scope mismatch');
   if(!nonempty(artifact.execution_id) || !nonempty(artifact.run_id) || !nonempty(artifact.producer) || !Array.isArray(history)) fail('missing provenance');
   for(let i=0;i<history.length;i++) {
