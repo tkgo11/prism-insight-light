@@ -120,6 +120,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Compare actual own data entries rather than JSON serialization; reject holes and accessors.",
       "next": "Check exact-head CI; inspect artifact spec ID coercion."
+    },
+    {
+      "id": "artifact-string-spec-011",
+      "parent": "31d2127b0006f20c2ae911c0ec460d82332d8cb0",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Reject non-string spec IDs before property-key coercion. Previous push CI 47564533867 both jobs successful; new regression pending.",
+      "next": "Check exact-head CI; inspect accessor-backed artifact fields."
     }
   ]
 }
