@@ -6,3 +6,4 @@
 | replay-duplicate-history-004 | ea9712c | 47375845671 | success | 2026-12-08 |
 | telemetry-compat-005 | 5d413e1 | 47386768250 | failure | 2026-12-08 |
 | node-offline-pytest-006 | 575ce27 | 47488363278 | success | 2026-12-08 |
+| replay-own-history-id-007 | cf9b1e5 | 47488552556 | success | 2026-12-09 |
