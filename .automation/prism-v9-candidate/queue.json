@@ -132,6 +132,18 @@
       "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
       "note": "Reject non-string spec IDs before property-key coercion. Previous push CI 47564533867 both jobs successful; new regression pending.",
       "next": "Check exact-head CI; inspect accessor-backed artifact fields."
+    },
+    {
+      "id": "artifact-data-fields-012",
+      "parent": "e0b596332439e0be10d753efd11eb9c71c24d3e3",
+      "status": "UNTESTED",
+      "paths": [
+        ".automation/prism-v9-candidate/evidence-artifact.mjs",
+        ".automation/prism-v9-candidate/tests/replay.test.mjs"
+      ],
+      "test": "python scripts/run_offline_pytest.py -q tests/test_candidate_node_regressions.py",
+      "note": "Reject accessor-backed required fields before reading them. Prior push run 47755674443 success; new CI pending.",
+      "next": "Inspect history accessor and overridden array methods; verify exact-head CI."
     }
   ]
 }

@@ -20,13 +20,14 @@ const specs=Object.freeze({
   'git-head-v1':Object.freeze({argv:Object.freeze(['git','rev-parse','HEAD']),kind:'head'}),
   'engine-tests-v1':Object.freeze({argv:Object.freeze(['node','--test','--test-reporter=tap','.automation/prism-upstream-sync/tools/prototype-v7/tests/maintenance-engine.test.mjs']),kind:'tap'}),
 });
+const ownData = (obj,key) => Object.hasOwn(Object.getOwnPropertyDescriptor(obj,key) ?? {},'value');
 function fail(message){throw Error(message);}
 export function specDigest(id) { if(typeof id!=='string' || !Object.hasOwn(specs,id)) fail('unknown spec'); return digest(JSON.stringify({id,argv:specs[id].argv,kind:specs[id].kind,tests:specs[id].kind==='tap'?TESTS:[]})); }
 // Specs live in this source file, not in artifact input; no arbitrary command is executed.
 export function validateArtifact(artifact, expected, history=[]) {
-  if(!artifact || typeof artifact!=='object' || !["schema_version","spec_id","spec_sha256","argv","head_sha","base_sha","round","execution_id","run_id","producer","exit_code","stdout","stdout_sha256"].every(key=>Object.hasOwn(artifact,key))) fail('missing own artifact fields');
+  if(!artifact || typeof artifact!=='object' || !["schema_version","spec_id","spec_sha256","argv","head_sha","base_sha","round","execution_id","run_id","producer","exit_code","stdout","stdout_sha256"].every(key=>ownData(artifact,key))) fail('missing own artifact fields');
   if(!artifact || artifact.schema_version!==1 || typeof artifact.spec_id!=='string' || !Object.hasOwn(specs,artifact.spec_id)) fail('unknown artifact schema or command spec');
-  if(!expected || typeof expected!=='object' || !['head_sha','base_sha','round','spec_sha256'].every(key=>Object.hasOwn(expected,key))) fail('missing own expected scope fields');
+  if(!expected || typeof expected!=='object' || !['head_sha','base_sha','round','spec_sha256'].every(key=>ownData(expected,key))) fail('missing own expected scope fields');
   const spec=specs[artifact.spec_id];
   if (!sha256(expected?.spec_sha256) || expected.spec_sha256!==specDigest(artifact.spec_id) || artifact.spec_sha256!==expected.spec_sha256) fail('command spec pin mismatch');
   if(!Array.isArray(artifact.argv) || artifact.argv.length!==spec.argv.length || !spec.argv.every((arg,i)=>Object.hasOwn(artifact.argv,i) && Object.getOwnPropertyDescriptor(artifact.argv,i)?.value===arg)) fail('command not allowlisted');
