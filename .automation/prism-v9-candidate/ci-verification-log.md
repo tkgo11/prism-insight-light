@@ -4,3 +4,4 @@
 | --- | --- | --- | --- | --- |
 | replay-sparse-history-003 | c3db4e2 | 47364582447 | success | 2026-12-08 |
 | replay-duplicate-history-004 | ea9712c | 47375845671 | success | 2026-12-08 |
+| telemetry-compat-005 | 5d413e1 | 47386768250 | failure | 2026-12-08 |
