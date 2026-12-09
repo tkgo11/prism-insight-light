@@ -10,3 +10,4 @@
 | artifact-own-fields-008 | 9522014 | 47493733406 | success | 2026-12-09 |
 | expected-own-scope-009 | 7af07fd | 47503777483 | success | 2026-12-09 |
 | argv-own-values-010 | 220e1d7 | 47509127865 | success | 2026-12-09 |
+| artifact-string-spec-011 | 31d2127 | 47564533867 | success | 2026-12-09 |
