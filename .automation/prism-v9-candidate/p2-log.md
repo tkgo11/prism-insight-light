@@ -5,3 +5,4 @@ PHASE 1 CLOSED 2026-12-09 (ci-verification-log.md 10 rows; last run 47755674443)
 | unit | result | evidence | date |
 | --- | --- | --- | --- |
 | U-001 | RESOLVED_BY_PIN | telemetry-compat-005: run 47386768250 (110 failures) fixed by 575ce27; requirements.txt caps opentelemetry-api and opentelemetry-sdk >=1.45.3,<1.46.0; baseline 7e20ad6 Tests 48259235809 success; retain cap until FastAPI stops calling pre-1.46 logger API positionally (provided baseline evidence). | 2026-12-10 |
+| U-002 | NODE-CI-RECORDED | Provided baseline evidence: 7e20ad6 Tests run 48259235809 success (Linux 3915 passed, Windows 247 passed); tests/test_candidate_node_regressions.py ran replay and checkpoint-tree suites; Node suite not run notes on items 003, 004 and 007-012 superseded. | 2026-12-11 |
