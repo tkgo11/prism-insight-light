@@ -67,7 +67,7 @@ class EventRiskOffStrategy:
                 update_json_list(self.config.runtime_path, append_validated)
                 return StrategyExecution("acknowledged", "Risk-off event recorded", signal.market, signal.ticker)
             return StrategyExecution("acknowledged", "Event signal acknowledged", signal.market, signal.ticker)
-        buy_amount = None
+        buy_amount_cap = None
         order_signal = signal
         risk_off_multiplier = None
         if signal.signal_type == "BUY":
@@ -83,6 +83,6 @@ class EventRiskOffStrategy:
                 # Shared execution resolves the actual default budget from the broker.
                 order_signal = replace(signal, position_fraction=signal.position_fraction * risk_off_multiplier)
                 configured_amount = signal.raw.get("buy_amount")
-                buy_amount = None if configured_amount in (None, "") else float(configured_amount)
-        result = await execute_order(order_signal, trading_mode=trading_mode, trader_kwargs=trader_kwargs, buy_amount=buy_amount, limit_price=signal.price)
+                buy_amount_cap = None if configured_amount in (None, "") else float(configured_amount)
+        result = await execute_order(order_signal, trading_mode=trading_mode, trader_kwargs=trader_kwargs, buy_amount_cap=buy_amount_cap, limit_price=signal.price)
         return execution_from_result(signal, result, "Event risk-off guarded execution", buy_size_multiplier=risk_off_multiplier)

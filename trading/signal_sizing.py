@@ -3,12 +3,27 @@
 from __future__ import annotations
 
 import math
+from decimal import Decimal
+
+from .buy_sizing import SignalSizingError, resolve_buy_amount
 from .schema import SignalMessage
-from .buy_sizing import resolve_buy_amount
 
 
-class SignalSizingError(ValueError):
-    """Pre-submission sizing rejection: no broker order has been sent."""
+def whole_shares_for_budget(amount: float, unit_price: float) -> int:
+    """Floor the ratio of the decimal budget and submitted unit price exactly."""
+    budget, budget_scale = Decimal(str(amount)).as_integer_ratio()
+    price, price_scale = Decimal(str(unit_price)).as_integer_ratio()
+    return budget * price_scale // (budget_scale * price)
+
+
+def partial_sell_quantity(held: int, fraction: float) -> int:
+    """Floor a decimal fraction of whole shares without rounding holdings."""
+    if type(held) is not int or held < 0:
+        raise SignalSizingError("Holdings must be a nonnegative whole-share quantity")
+    if isinstance(fraction, bool) or not 0 < fraction <= 1:
+        raise SignalSizingError("sell_fraction must be greater than 0 and at most 1")
+    numerator, denominator = Decimal(str(fraction)).as_integer_ratio()
+    return held * numerator // denominator
 
 
 def configured_buy_budget(trader: object, *, market: str) -> float | None:

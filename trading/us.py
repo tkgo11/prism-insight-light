@@ -24,6 +24,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation, ROUND_DOWN
 from pathlib import Path
 from typing import Optional, Dict, List, Any
 
@@ -64,6 +65,7 @@ PROJECT_ROOT = TRADING_DIR.parent
 
 from . import kis_auth as ka
 from .buy_sizing import build_buy_sizing, resolve_buy_amount
+from .signal_sizing import partial_sell_quantity, whole_shares_for_budget
 from .execution_outcome import (
     PortfolioInquiryError,
     classify_broker_result,
@@ -112,24 +114,31 @@ def _safe_float(value, default: float = 0.0) -> float:
     return converted
 
 
-def _safe_int(value, default: int = 0) -> int:
+def _buy_limit_price_at_cents(value: float | None) -> float:
+    try:
+        price = Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    except InvalidOperation:
+        return 0.0
+    return float(price) if price.is_finite() else 0.0
+
+
+def _safe_int(value, default: int = 0, *, exact: bool = False) -> int:
     """
     Safely convert value to int, handling empty strings and None.
 
     Args:
         value: Value to convert (can be str, int, float, None, or '')
         default: Default value if conversion fails
+        exact: Reject fractional values when converting share quantities.
 
     Returns:
         int: Converted value or default
     """
-    if value is None or value == '':
-        return default
     try:
-        converted = float(value)  # Handle "123.0" string case
-    except (ValueError, TypeError):
+        converted = Decimal(str(value))
+    except InvalidOperation:
         return default
-    if not math.isfinite(converted):
+    if not converted.is_finite() or (exact and converted != converted.to_integral_value()):
         return default
     return int(converted)
 
@@ -596,7 +605,7 @@ class USStockTrading:
             else 0.0
         )
         integrated_orderable = _safe_float(buyable.get("frcr_ord_psbl_amt1")) if buyable else 0.0
-        integrated_max_quantity = _safe_int(buyable.get("ovrs_max_ord_psbl_qty")) if buyable else 0
+        integrated_max_quantity = _safe_int(buyable.get("ovrs_max_ord_psbl_qty"), exact=True) if buyable else 0
         if integrated_orderable > 0 and integrated_max_quantity > 0 and price > 0:
             integrated_orderable = min(integrated_orderable, integrated_max_quantity * price)
             after_exchange_orderable = max(after_exchange_orderable, integrated_orderable)
@@ -649,14 +658,14 @@ class USStockTrading:
                     cash_orderable,
                 )
                 return cash_orderable, info
-            return requested_amount, info
+            return 0.0, info
 
         shortfall = requested_amount - cash_orderable
         if shortfall < auto_exchange.min_shortfall_usd:
             return min(requested_amount, cash_orderable), info
 
         if not buyable:
-            return min(requested_amount, cash_orderable) if cash_orderable > 0 else requested_amount, info
+            return min(requested_amount, cash_orderable), info
 
         exchange_rate = _safe_float(buyable.get("exrt"), _safe_float(summary.get("exchange_rate")))
         orderable_usd = max(cash_orderable, after_exchange_orderable)
@@ -666,9 +675,7 @@ class USStockTrading:
             orderable_usd = min(orderable_usd, cash_orderable + max_exchange_usd)
 
         if orderable_usd <= cash_orderable:
-            if cash_orderable > 0 or has_current_orderable:
-                return min(requested_amount, cash_orderable), info
-            return requested_amount, info
+            return min(requested_amount, cash_orderable), info
 
         resolved = min(requested_amount, orderable_usd)
         info.update(
@@ -735,7 +742,7 @@ class USStockTrading:
             resolved_exchange,
         )
 
-        quantity = math.floor(resolved_amount / current_price)
+        quantity = whole_shares_for_budget(resolved_amount, current_price)
 
         if quantity == 0:
             logger.warning(f"[{ticker}] Price ${current_price:.2f} > Amount ${resolved_amount:.2f} - Cannot buy")
@@ -881,11 +888,8 @@ class USStockTrading:
                 'message': 'Auto trading is disabled (AUTO_TRADING=False)'
             }
 
-        try:
-            normalized_limit_price = float(limit_price)
-        except (TypeError, ValueError):
-            normalized_limit_price = float("nan")
-        if not math.isfinite(normalized_limit_price) or normalized_limit_price <= 0:
+        normalized_limit_price = _buy_limit_price_at_cents(limit_price)
+        if normalized_limit_price <= 0:
             return {
                 'success': False,
                 'order_no': None,
@@ -904,7 +908,7 @@ class USStockTrading:
         amount, buy_info = self._resolve_orderable_usd(ticker, amount, limit_price, exchange)
 
         # Calculate quantity based on limit price
-        buy_quantity = math.floor(amount / limit_price)
+        buy_quantity = whole_shares_for_budget(amount, limit_price)
 
         if buy_quantity <= 0:
             return {
@@ -1207,7 +1211,8 @@ class USStockTrading:
                 'message': 'Auto trading is disabled (AUTO_TRADING=False)'
             }
 
-        if not limit_price or limit_price <= 0:
+        limit_price = _buy_limit_price_at_cents(limit_price)
+        if limit_price <= 0:
             return {
                 'success': False,
                 'order_no': None,
@@ -1229,7 +1234,7 @@ class USStockTrading:
         amount, buy_info = self._resolve_orderable_usd(ticker, amount, limit_price, exchange)
 
         # Calculate quantity based on limit price
-        buy_quantity = math.floor(amount / limit_price)
+        buy_quantity = whole_shares_for_budget(amount, limit_price)
 
         if buy_quantity <= 0:
             return {
@@ -1637,11 +1642,12 @@ class USStockTrading:
                         # async balance_split buys from rejecting small USD cash
                         # balances before opt-in auto exchange can be considered.
                         current_price = price_info['current_price']
-                        effective_limit_price = (
-                            limit_price
-                            if limit_price and limit_price > 0
-                            else current_price
+                        effective_limit_price = _buy_limit_price_at_cents(
+                            limit_price if limit_price and limit_price > 0 else current_price
                         )
+                        if effective_limit_price <= 0:
+                            result["message"] = "No positive US limit price at cent precision"
+                            return result
                         resolved_exchange = normalize_exchange_code(price_info.get("exchange"))
                         if not resolved_exchange:
                             result["message"] = "KIS could not validate a supported US exchange for this ticker"
@@ -1653,9 +1659,7 @@ class USStockTrading:
                             effective_limit_price,
                             resolved_exchange,
                         )
-                        buy_quantity = math.floor(
-                            resolved_amount / effective_limit_price
-                        )
+                        buy_quantity = whole_shares_for_budget(resolved_amount, effective_limit_price)
 
                         if buy_quantity <= 0:
                             result['message'] = f'Buy quantity is 0 (amount: ${resolved_amount:.2f})'
@@ -1773,7 +1777,7 @@ class USStockTrading:
                             if not 0 < sell_fraction <= 1:
                                 result['message'] = 'sell_fraction must be greater than 0 and at most 1'
                                 return result
-                            holding_quantity = math.floor(holding_quantity * sell_fraction)
+                            holding_quantity = partial_sell_quantity(holding_quantity, sell_fraction)
                             if holding_quantity <= 0:
                                 result['message'] = 'Partial sell quantity rounds down to 0 shares'
                                 return result
@@ -1939,6 +1943,9 @@ class USStockTrading:
                 res = self._request(api_url, tr_id, params)
 
                 if res.isOK():
+                    header = getattr(res, "getHeader", lambda: None)()
+                    if getattr(header, "tr_cont", "") in ("F", "M"):
+                        raise ValueError("Balance inquiry returned a partial page")
                     output1 = res.getBody().output1
 
                     if not isinstance(output1, list):
@@ -1946,7 +1953,7 @@ class USStockTrading:
 
                     for item in output1:
                         # Use safe conversion to handle empty strings
-                        quantity = _safe_int(item.get('ovrs_cblc_qty'))
+                        quantity = _safe_int(item.get('ovrs_cblc_qty'), exact=True)
                         if quantity > 0:
                             item_ticker = item.get('ovrs_pdno', '')
                             item_exchange = (
@@ -2066,7 +2073,7 @@ class USStockTrading:
                             break
 
                 # Calculate from portfolio for stock totals
-                portfolio = self.get_portfolio()
+                portfolio = self.get_portfolio(raise_on_error=True)
                 stock_eval = sum(s['eval_amount'] for s in portfolio)
                 total_eval = stock_eval + usd_cash
                 total_profit = sum(s['profit_amount'] for s in portfolio)
