@@ -28,6 +28,7 @@ from .kis_auth import (
     TokenRequestError
 )
 from .buy_sizing import build_buy_sizing, resolve_buy_amount
+from .signal_sizing import partial_sell_quantity, whole_shares_for_budget
 from .execution_outcome import (
     PortfolioInquiryError,
     classify_broker_result,
@@ -383,7 +384,7 @@ class DomesticStockTrading:
             return 0
 
         # Calculate buyable quantity (floor division)
-        current_quantity = math.floor(amount / current_price)
+        current_quantity = whole_shares_for_budget(amount, current_price)
 
         if current_quantity == 0:
             logger.warning(f"[{stock_code}] Current price {current_price:,} KRW > Buy amount {amount:,} KRW - Cannot buy")
@@ -561,7 +562,7 @@ class DomesticStockTrading:
         amount = self._resolve_buy_amount(buy_amount)
 
         # Calculate buyable quantity (based on limit price)
-        buy_quantity = math.floor(amount / effective_limit_price)
+        buy_quantity = whole_shares_for_budget(amount, effective_limit_price)
 
         if buy_quantity <= 0:
             return {
@@ -819,7 +820,7 @@ class DomesticStockTrading:
             ord_dvsn_cd = "00"  # Limit price
             ord_unpr = str(int(effective_limit_price))
             # Calculate quantity based on limit price (must be int for API)
-            buy_quantity = int(amount // effective_limit_price)
+            buy_quantity = whole_shares_for_budget(amount, effective_limit_price)
             logger.info(f"[{stock_code}] Reserved order limit price: {effective_limit_price:,} KRW, quantity: {buy_quantity} shares")
         else:
             ord_dvsn_cd = "01"  # Market price
@@ -1366,7 +1367,7 @@ class DomesticStockTrading:
                             else None
                         )
                         effective_price = requested_limit_price or int(current_price)
-                        buy_quantity = math.floor(amount / effective_price)
+                        buy_quantity = whole_shares_for_budget(amount, effective_price)
 
                         if buy_quantity <= 0:
                             result['message'] = f'Buyable quantity is 0 (buy amount: {amount:,} KRW)'
@@ -1517,7 +1518,7 @@ class DomesticStockTrading:
                             if not 0 < sell_fraction <= 1:
                                 result['message'] = 'sell_fraction must be greater than 0 and at most 1'
                                 return result
-                            holding_quantity = math.floor(holding_quantity * sell_fraction)
+                            holding_quantity = partial_sell_quantity(holding_quantity, sell_fraction)
                             if holding_quantity <= 0:
                                 result['message'] = 'Partial sell quantity rounds down to 0 shares'
                                 return result
@@ -1632,6 +1633,9 @@ class DomesticStockTrading:
             res = self._request(api_url, tr_id, params)
 
             if res.isOK():
+                header = getattr(res, "getHeader", lambda: None)()
+                if getattr(header, "tr_cont", "") in ("F", "M"):
+                    raise ValueError("Balance inquiry returned a partial page")
                 current_portfolio = []
                 output1 = res.getBody().output1  # Holdings list
                 output2 = res.getBody().output2[0]  # Account summary

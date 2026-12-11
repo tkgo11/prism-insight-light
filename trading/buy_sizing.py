@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from dataclasses import dataclass
 from typing import Any
 
-logger = logging.getLogger(__name__)
+
+class SignalSizingError(ValueError):
+    """Pre-submission sizing rejection: no broker order has been sent."""
 
 
 @dataclass(frozen=True)
@@ -78,28 +79,16 @@ def resolve_buy_amount(
 
     percent = config.asset_percent or 0
     summary = account_summary or {}
-    total_assets = float(summary.get("total_eval_amount") or 0)
-    available_amount = float(summary.get("available_amount") or 0)
-    percent_amount = total_assets * percent / 100
-
-    if percent_amount <= 0:
-        logger.warning(
-            "Cannot resolve %.4g%% buy amount: total account assets are unavailable for %s; using configured fallback %.2f",
-            percent,
-            currency,
-            fallback_amount,
+    try:
+        total_assets = float(summary.get("total_eval_amount") or 0)
+        available_amount = float(summary.get("available_amount") or 0)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SignalSizingError(f"Asset-percent BUY requires verified {currency} balances") from exc
+    if (
+        not math.isfinite(total_assets) or total_assets <= 0
+        or not math.isfinite(available_amount) or available_amount <= 0
+    ):
+        raise SignalSizingError(
+            f"Asset-percent BUY requires verified {currency} assets and positive orderable cash"
         )
-        return float(fallback_amount)
-
-    if available_amount > 0 and percent_amount > available_amount:
-        logger.info(
-            "Capping %.4g%% buy amount %.2f %s to available balance %.2f %s",
-            percent,
-            percent_amount,
-            currency,
-            available_amount,
-            currency,
-        )
-        return available_amount
-
-    return percent_amount
+    return min(total_assets * (percent / 100), available_amount)

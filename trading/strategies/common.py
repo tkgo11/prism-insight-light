@@ -18,7 +18,7 @@ from ..domestic import AsyncTradingContext
 from ..execution_outcome import classify_broker_result
 from ..file_lock import FileLock, fsync_parent_directory
 from ..schema import SignalMessage
-from ..signal_sizing import adjusted_sell_fraction, configured_buy_budget, scaled_buy_amount
+from ..signal_sizing import SignalSizingError, adjusted_sell_fraction, configured_buy_budget, scaled_buy_amount
 from ..us import USStockTrading
 
 logger = logging.getLogger(__name__)
@@ -147,13 +147,25 @@ def market_base_amount(signal: SignalMessage, *, krw: float, usd: float) -> floa
     return usd if signal.market == "US" else krw
 
 
-async def execute_order(signal: SignalMessage, *, trading_mode: str, buy_amount: float | None = None, limit_price: float | None = None, sell_fraction: float | None = None, trader_kwargs: dict[str, Any] | None = None) -> dict[str, Any]:
+async def execute_order(signal: SignalMessage, *, trading_mode: str, buy_amount: float | None = None, limit_price: float | None = None, sell_fraction: float | None = None, trader_kwargs: dict[str, Any] | None = None, buy_amount_cap: float | None = None) -> dict[str, Any]:
+    def sized_buy(trader: object) -> float | None:
+        base = buy_amount
+        if buy_amount_cap is not None:
+            configured = configured_buy_budget(trader, market=signal.market)
+            if configured is None or not math.isfinite(configured) or configured <= 0:
+                raise SignalSizingError("BUY amount cap requires a verified local budget")
+            if not math.isfinite(buy_amount_cap) or buy_amount_cap <= 0:
+                raise SignalSizingError("BUY amount cap must be finite and positive")
+            base = min(configured, buy_amount_cap)
+        elif base is None and signal.position_fraction != 1.0:
+            base = configured_buy_budget(trader, market=signal.market)
+        return scaled_buy_amount(signal, base)
+
     kwargs = {"mode": trading_mode, **(trader_kwargs or {})}
     if signal.market == "US":
         trader = USStockTrading(**kwargs)
         if signal.signal_type == "BUY":
-            base = buy_amount if buy_amount is not None else configured_buy_budget(trader, market=signal.market)
-            sized = scaled_buy_amount(signal, base) if signal.position_fraction != 1.0 else buy_amount
+            sized = sized_buy(trader)
             return await trader.async_buy_stock(ticker=signal.ticker, buy_amount=sized, limit_price=limit_price)
         return await trader.async_sell_stock(
             ticker=signal.ticker,
@@ -163,8 +175,7 @@ async def execute_order(signal: SignalMessage, *, trading_mode: str, buy_amount:
 
     async with AsyncTradingContext(**kwargs) as trader:
         if signal.signal_type == "BUY":
-            base = buy_amount if buy_amount is not None else configured_buy_budget(trader, market=signal.market)
-            sized = scaled_buy_amount(signal, base) if signal.position_fraction != 1.0 else buy_amount
+            sized = sized_buy(trader)
             return await trader.async_buy_stock(
                 stock_code=signal.ticker,
                 buy_amount=None if sized is None else int(sized),

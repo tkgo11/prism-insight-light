@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from . import kis_auth as ka
 from . import yaml_compat as yaml
@@ -405,32 +406,31 @@ class MultiAccountTradeDispatcher:
 
         for account in accounts:
             account_id = _account_id(account["account_key"])
-            identity, aliases = execution_identities(signal.raw, account["account_key"])
-            if self.dispatcher.execution_dedupe:
-                claimed, previous_status = await asyncio.to_thread(
-                    self.ledger.claim, identity, aliases=aliases
+            identity, aliases = self.dispatcher._execution_claim(signal, account["account_key"])
+            claimed, previous_status = await asyncio.to_thread(
+                self.ledger.claim, identity, aliases=aliases
+            )
+            if not claimed:
+                results.append(
+                    AccountDispatchResult(
+                        account=account["name"],
+                        account_id=account_id,
+                        status="skipped",
+                        message=f"Duplicate signal/account execution suppressed (previous status: {previous_status})",
+                        previous_status=previous_status,
+                    )
                 )
-                if not claimed:
-                    results.append(
-                        AccountDispatchResult(
-                            account=account["name"],
-                            account_id=account_id,
-                            status="skipped",
-                            message=f"Duplicate signal/account execution suppressed (previous status: {previous_status})",
-                            previous_status=previous_status,
-                        )
-                    )
-                    self.dispatcher.signal_gate.audit_record(
-                        signal=signal,
-                        reason=REASON_DUPLICATE,
-                        detail=f"Duplicate execution suppressed for account {account['name']} (previous status: {previous_status})",
-                        path="multi_account_dispatch",
-                    )
-                    logger.warning(
-                        "[Account: %s] suppressed duplicate automatic %s %s(%s)",
-                        account["name"], signal.signal_type, signal.company_name, signal.ticker,
-                    )
-                    continue
+                self.dispatcher.signal_gate.audit_record(
+                    signal=signal,
+                    reason=REASON_DUPLICATE,
+                    detail=f"Duplicate execution suppressed for account {account['name']} (previous status: {previous_status})",
+                    path="multi_account_dispatch",
+                )
+                logger.warning(
+                    "[Account: %s] suppressed duplicate automatic %s %s(%s)",
+                    account["name"], signal.signal_type, signal.company_name, signal.ticker,
+                )
+                continue
             try:
                 serialized_kwargs: dict[str, Any] = {"allow_queue": False, "account": account}
                 if queued_context is not None:
@@ -438,17 +438,12 @@ class MultiAccountTradeDispatcher:
                 result = await self.dispatcher._dispatch_serialized(
                     signal, **serialized_kwargs
                 )
-                if self.dispatcher.execution_dedupe:
-                    if result.status == "deferred":
-                        # The inner market re-check can still defer after the
-                        # claim (an earlier account's workflow may straddle a
-                        # market boundary). Nothing was submitted, so the claim
-                        # must be released or the identity is poisoned forever.
-                        await asyncio.to_thread(self.ledger.release, identity)
-                    else:
-                        await asyncio.to_thread(
-                            self.ledger.finalize, identity, result.status
-                        )
+                if result.status == "deferred":
+                    # The inner market re-check can defer after the claim.
+                    # Release it because nothing was submitted.
+                    await asyncio.to_thread(self.ledger.release, identity)
+                else:
+                    await asyncio.to_thread(self.ledger.finalize, identity, result.status)
                 results.append(
                     AccountDispatchResult(
                         account=account["name"],
@@ -464,13 +459,11 @@ class MultiAccountTradeDispatcher:
                     result.status, result.message,
                 )
             except asyncio.CancelledError:
-                if self.dispatcher.execution_dedupe:
-                    self.ledger.finalize(identity, "unknown")
+                self.ledger.finalize(identity, "unknown")
                 raise
             except Exception as exc:  # noqa: BLE001 - each account is an isolated boundary
                 error_message = f"{type(exc).__name__}: {str(exc)[:512]}"
-                if self.dispatcher.execution_dedupe:
-                    self.ledger.finalize(identity, "unknown")
+                self.ledger.finalize(identity, "unknown")
                 results.append(
                     AccountDispatchResult(
                         account=account["name"],
@@ -771,9 +764,9 @@ class TradeDispatcher:
                 )
 
         identity = None
-        if account is None and self.execution_dedupe:
-            identity, aliases = execution_identities(
-                signal.raw, self._single_account_execution_selector(signal)
+        if account is None:
+            identity, aliases = self._execution_claim(
+                signal, self._single_account_execution_selector(signal)
             )
             claimed, previous_status = await asyncio.to_thread(
                 self.execution_ledger.claim, identity, aliases=aliases
@@ -1097,6 +1090,12 @@ class TradeDispatcher:
             account_index=self.account_index,
         )
         return _account_id(account["account_key"])
+
+    def _execution_claim(self, signal: SignalMessage, account_key: str) -> tuple[str, tuple[str, ...]]:
+        if self.execution_dedupe:
+            return execution_identities(signal.raw, account_key)
+        # Explicitly repeatable orders still require a durable claim per attempt.
+        return execution_identities(signal.raw, f"{account_key}:attempt:{uuid4().hex}")
 
     def _single_account_execution_selector(self, signal: SignalMessage) -> str:
         if self.account_name:
