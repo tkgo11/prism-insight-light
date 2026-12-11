@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -15,17 +14,52 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .config_paths import runtime_file_path
 from .domestic import DomesticStockTrading, MultiAccountDomesticStockTrading
 from .file_lock import FileLock, fsync_parent_directory
 from .market_hours import is_market_open
-from .schema import SignalMessage, parse_signal_payload
+from .schema import parse_signal_payload
+from .stop_loss_quote import StopLossQuoteSource, fresh_quote, quote_expiry
 from .us import MultiAccountUSStockTrading, USStockTrading
 
 logger = logging.getLogger("trading.stop_loss_watcher")
 
 DEFAULT_STOP_LOSS_POSITIONS_PATH = Path("runtime") / "stop_loss_positions.json"
+
+
+def _execution_status(record: dict[str, Any]) -> str:
+    """Validate the complete claim. Legacy entries have no proof of an unsent order."""
+    execution = record.get("execution")
+    if not isinstance(execution, dict):
+        return "unverified"
+    fields = {"position_id", "fired", "status", "triggered_at", "broker_order_ids"}
+    if execution.keys() != fields:
+        return "unverified"
+    position_id = execution["position_id"]
+    if not isinstance(position_id, str) or len(position_id) != 32 or any(
+        c not in "0123456789abcdef" for c in position_id
+    ):
+        return "unverified"
+    ids = execution["broker_order_ids"]
+    if not isinstance(ids, list) or any(not isinstance(i, str) or not i.strip() for i in ids):
+        return "unverified"
+    status = execution["status"]
+    timestamp = execution["triggered_at"]
+    if status == "armed" and execution["fired"] is False and timestamp is None and not ids:
+        return "armed"
+    if (status not in ("pending", "accepted", "unknown") or execution["fired"] is not True
+            or not isinstance(timestamp, str)):
+        return "unverified"
+    try:
+        if datetime.fromisoformat(timestamp).utcoffset() is None:
+            return "unverified"
+    except ValueError:
+        return "unverified"
+    if (status == "pending" and ids) or (status == "accepted" and not ids):
+        return "unverified"
+    return status
 
 
 def default_stop_loss_positions_path() -> Path:
@@ -140,6 +174,7 @@ class StopLossTracker:
     def __init__(self, path: Path | None = None) -> None:
         self.path = path or default_stop_loss_positions_path()
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
+        self.initialized_path = self.path.with_suffix(self.path.suffix + ".initialized")
         try:
             self.path.parent.mkdir(parents=True, exist_ok=False)
         except FileExistsError:
@@ -166,7 +201,7 @@ class StopLossTracker:
                 return canonical
         return key
 
-    def _load(self) -> dict[str, dict[str, Any]]:
+    def _load(self, *, require_ledger: bool = False) -> dict[str, dict[str, Any]]:
         try:
             raw = self.path.read_text(encoding="utf-8")
             # Duplicate JSON keys silently overwrite an earlier stop price with
@@ -181,7 +216,11 @@ class StopLossTracker:
                 return obj
 
             data = json.loads(raw, object_pairs_hook=unique_object_pairs)
-        except FileNotFoundError:
+        except FileNotFoundError as exc:
+            if require_ledger or self.initialized_path.exists():
+                raise RuntimeError(
+                    "Stop-loss ledger is missing; restore and reconcile it before trading"
+                ) from exc
             return {}
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
             logger.error(
@@ -246,6 +285,12 @@ class StopLossTracker:
         # configured ledger path (or collide with another writer). Use a unique
         # same-directory file so replacement stays atomic even for *.tmp paths.
         temporary_path: Path | None = None
+        # The marker prevents normal BUY registration from silently creating
+        # a fresh ledger after the position file disappears.
+        if not self.initialized_path.exists():
+            with self.initialized_path.open("xb") as marker:
+                os.fsync(marker.fileno())
+            fsync_parent_directory(self.initialized_path)
         try:
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=self.path.parent,
@@ -316,6 +361,10 @@ class StopLossTracker:
             # quarantined instrument. Its original evidence must be reconciled
             # by an operator before a new stop level can become actionable.
             for stored_key, stored in positions.items():
+                if stored_key != key and stored_key.upper() == key.upper():
+                    raise ValueError(
+                        "Conflicting stop-loss instrument requires operator reconciliation"
+                    )
                 if not isinstance(stored, dict):
                     continue
                 stored_market, stored_ticker = stored.get("market"), stored.get("ticker")
@@ -328,6 +377,14 @@ class StopLossTracker:
                         "Conflicting stop-loss instrument requires operator reconciliation"
                     )
             existing = positions.get(key)
+            if key in positions and (
+                not isinstance(existing, dict) or _execution_status(existing) != "armed"
+            ):
+                logger.critical(
+                    "Keeping fired or unverified stop for %s %s; broker reconciliation required before re-arming",
+                    market, ticker,
+                )
+                return
             created_at = existing.get("created_at") if isinstance(existing, dict) else now_iso
             pos = TrackedPosition(
                 market=market.upper(),
@@ -339,7 +396,14 @@ class StopLossTracker:
                 created_at=created_at or now_iso,
                 updated_at=now_iso,
             )
-            positions[key] = pos.to_dict()
+            execution = existing["execution"] if isinstance(existing, dict) else {
+                "position_id": uuid4().hex,
+                "fired": False,
+                "status": "armed",
+                "triggered_at": None,
+                "broker_order_ids": [],
+            }
+            positions[key] = dict(pos.to_dict(), execution=execution)
             self._save(positions)
             logger.info(
                 "[StopLossTracker] Registered %s %s with stop_loss=%s (entry=%s)",
@@ -377,6 +441,9 @@ class StopLossTracker:
             if not isinstance(record, dict):
                 logger.error("[StopLossTracker] Refusing to delete malformed record for %s %s", market, ticker)
                 return False
+            if "execution" in record and _execution_status(record) != "armed":
+                logger.critical("Refusing to remove unreconciled stop for %s %s", market, ticker)
+                return False
             if expected_record is not None and record != expected_record:
                 logger.info("[StopLossTracker] Keeping %s %s: record changed since inspection", market, ticker)
                 return False
@@ -392,8 +459,17 @@ class StopLossTracker:
             logger.info("[StopLossTracker] Removed %s %s from stop-loss tracking", market.upper(), ticker)
             return True
 
-    def get_positions(self, market: str | None = None) -> list[dict[str, Any]]:
+    def get_positions(
+        self, market: str | None = None, *, require_ledger: bool = False
+    ) -> list[dict[str, Any]]:
         """Return valid tracked positions without discarding corrupt records on disk."""
+        with FileLock(self.lock_path):
+            data = self._load(require_ledger=require_ledger)
+        return self._valid_positions(data, market)
+
+    def _valid_positions(
+        self, data: dict[str, dict[str, Any]], market: str | None = None
+    ) -> list[dict[str, Any]]:
         def valid_stored_price(value: Any, *, positive: bool = False) -> bool:
             # Legacy/manual JSON can contain booleans or NaN/Infinity. A bool
             # becomes 1.0 under float(), and nonfinite stop levels could
@@ -406,9 +482,7 @@ class StopLossTracker:
                 return False
             return math.isfinite(number) and (number > 0 if positive else number >= 0)
 
-        with FileLock(self.lock_path):
-            data = self._load()
-            items = list(data.items())
+        items = list(data.items())
         target_market = market.strip().upper() if market else None
         # Older versions may already have migrated a duplicate list into a
         # dictionary while leaving the first conflicting entry actionable.
@@ -416,6 +490,10 @@ class StopLossTracker:
         quarantined_instruments: set[str] = set()
         active_instrument_counts: dict[str, int] = {}
         for key, item in items:
+            key_market, _, key_ticker = key.partition(":")
+            if key_market.upper() in ("KR", "US") and key_ticker:
+                canonical_key = f"{key_market.upper()}:{key_ticker.strip().upper()}"
+                active_instrument_counts[canonical_key] = active_instrument_counts.get(canonical_key, 0) + 1
             if not isinstance(item, dict):
                 continue
             q_market, q_ticker = item.get("market"), item.get("ticker")
@@ -424,8 +502,6 @@ class StopLossTracker:
             canonical_key = f"{q_market.strip().upper()}:{q_ticker.strip().upper()}"
             if key.startswith("__legacy_unverified_"):
                 quarantined_instruments.add(canonical_key)
-            elif self._key(q_market, q_ticker) == key:
-                active_instrument_counts[canonical_key] = active_instrument_counts.get(canonical_key, 0) + 1
         valid: list[dict[str, Any]] = []
         for key, item in items:
             if isinstance(item, dict) and isinstance(item.get("market"), str) and isinstance(item.get("ticker"), str):
@@ -463,8 +539,56 @@ class StopLossTracker:
             data = self._load()
             return data.get(self._lookup_key(data, market, ticker))
 
+    def claim_sell(
+        self, market: str, ticker: str, snapshot: dict[str, Any], stop_event: threading.Event
+    ) -> dict[str, Any] | None:
+        """Compare and persist the sole claim before any broker call."""
+        with FileLock(self.lock_path):
+            if stop_event.is_set():
+                return None
+            positions = self._load(require_ledger=True)
+            key = self._key(market, ticker)
+            current = positions.get(key)
+            if (
+                current != snapshot
+                or _execution_status(snapshot) != "armed"
+                or current not in self._valid_positions(positions, market)
+            ):
+                return None
+            execution = dict(
+                snapshot["execution"],
+                fired=True,
+                status="pending",
+                triggered_at=datetime.now(timezone.utc).isoformat(),
+            )
+            claimed = dict(current, execution=execution)
+            positions[key] = claimed
+            self._save(positions)
+            return claimed
+
+    def record_sell_result(
+        self, market: str, ticker: str, claimed: dict[str, Any], order_ids: list[str], *, accepted: bool
+    ) -> None:
+        with FileLock(self.lock_path):
+            positions = self._load()
+            key = self._key(market, ticker)
+            if positions.get(key) != claimed:
+                raise RuntimeError("Durable stop-loss claim changed during broker submission")
+            execution = dict(
+                claimed["execution"],
+                status="accepted" if accepted else "unknown",
+                broker_order_ids=order_ids,
+            )
+            positions[key] = dict(claimed, execution=execution)
+            self._save(positions)
+
     def clear(self) -> None:
         with FileLock(self.lock_path):
+            if any(
+                not isinstance(record, dict) or _execution_status(record) != "armed"
+                for record in self._load().values()
+            ):
+                raise RuntimeError("Stop-loss reconciliation required before clearing ledger")
             self._save({})
 
 
@@ -487,7 +611,8 @@ class StopLossWatcher:
         self._thread: threading.Thread | None = None
         self._traders: dict[str, Any] = {}
         self._last_holding_check: dict[str, float] = {}
-        self._last_trigger_attempt: dict[str, float] = {}
+        self._checking = False
+        self._read_failures: dict[tuple[str, str, str], int] = {}
 
     def start(self) -> None:
         if not self.config.enabled:
@@ -496,8 +621,11 @@ class StopLossWatcher:
         if getattr(self.dispatcher, "dry_run", False):
             logger.info("Stop-loss watcher disabled in dry-run mode")
             return
-        self._thread = threading.Thread(target=self._run, name="stop-loss-watcher", daemon=True)
-        self._thread.start()
+        with self._activity_lock:
+            if self._stop_event.is_set() or self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._run, name="stop-loss-watcher", daemon=True)
+            self._thread.start()
         logger.info(
             "Stop-loss watcher started (poll_seconds=%s, request_interval=%ss)",
             self.config.poll_seconds,
@@ -518,33 +646,34 @@ class StopLossWatcher:
                 logger.info("Stop-loss watcher stopped")
 
     def _run(self) -> None:
-        while not self._stop_event.wait(self.config.poll_seconds):
-            with self._activity_lock:
-                if self._stop_event.is_set():
-                    return
-                if self.work_tracker is not None and not self.work_tracker.begin():
-                    return
-            try:
+        # Inspect durable claims immediately, even outside trading hours.
+        try:
+            while not self._stop_event.is_set():
                 self.check_stop_loss_once()
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Stop-loss watcher error during check cycle: %s", exc)
-            finally:
-                if self.work_tracker is not None:
-                    self.work_tracker.end()
+                self._stop_event.wait(self.config.poll_seconds)
+        except Exception:
+            self._stop_with_error("poll loop failed", exc_info=True)
 
     def _get_trader(self, market: str):
         mode = getattr(self.dispatcher, "trading_mode", "real")
         multi_account = getattr(self.dispatcher, "multi_account_enabled", False)
         if market == "US":
-            return MultiAccountUSStockTrading(mode=mode) if multi_account else USStockTrading(mode=mode)
-        return MultiAccountDomesticStockTrading(mode=mode) if multi_account else DomesticStockTrading(mode=mode)
+            trader = MultiAccountUSStockTrading(mode=mode) if multi_account else USStockTrading(mode=mode)
+        else:
+            trader = MultiAccountDomesticStockTrading(mode=mode) if multi_account else DomesticStockTrading(mode=mode)
+        primary = trader._get_primary_trader() if multi_account else trader
+        return StopLossQuoteSource(market, primary, trader.get_holding_quantity)
 
     def _get_cached_trader(self, market: str):
         trader = self._traders.get(market)
         if trader is None:
             trader = self._get_trader(market)
-            self._traders[market] = trader
+            trader = self._traders.setdefault(market, trader)
         return trader
+
+    def _stop_with_error(self, message: str, *args: Any, exc_info: bool = False) -> None:
+        self.request_stop()
+        logger.critical("Stop-loss watcher stopped; " + message, *args, exc_info=exc_info)
 
     def _holding_check_due(self, market: str, now: float) -> bool:
         last = self._last_holding_check.get(market)
@@ -553,143 +682,113 @@ class StopLossWatcher:
         return now - last >= self.config.holding_check_interval_seconds
 
     def check_stop_loss_once(self) -> list[dict[str, Any]]:
-        """Inspect tracked positions and trigger automatic SELL when current price <= stop_loss."""
-        triggered_results: list[dict[str, Any]] = []
+        """Run one poll cycle. Overlapping cycles never wait on broker I/O."""
+        with self._activity_lock:
+            if self._stop_event.is_set() or self._checking:
+                return []
+            if self.work_tracker is not None and not self.work_tracker.begin():
+                self._stop_event.set()
+                return []
+            self._checking = True
+        try:
+            return self._check_positions()
+        except Exception:
+            self._stop_with_error("ledger or poll failure requires operator intervention", exc_info=True)
+            return []
+        finally:
+            if self.work_tracker is not None:
+                self.work_tracker.end()
+            with self._activity_lock:
+                self._checking = False
+
+    def _check_positions(self) -> list[dict[str, Any]]:
+        positions = self.tracker.get_positions(require_ledger=True)
+        active = {(p["market"].strip().upper(), p["ticker"]) for p in positions}
+        self._read_failures = {
+            key: count for key, count in self._read_failures.items() if key[:2] in active
+        }
+        results: list[dict[str, Any]] = []
+        for pos in positions:
+            status = _execution_status(pos)
+            if status in ("pending", "unknown") or (status == "unverified" and "execution" in pos):
+                self._stop_with_error(
+                    "%s %s has unresolved execution state (%s); broker reconciliation required",
+                    pos["market"], pos["ticker"], status,
+                )
+                return results
+            if status == "unverified":
+                logger.critical(
+                    "%s %s legacy stop has no execution history; broker reconciliation required",
+                    pos["market"], pos["ticker"],
+                )
+            elif status == "accepted":
+                logger.critical(
+                    "%s %s stop already fired (order IDs %s); verify terminal orders and holdings "
+                    "before re-arming; broker reconciliation required",
+                    pos["market"], pos["ticker"], pos["execution"]["broker_order_ids"],
+                )
 
         for market in ("KR", "US"):
             if self._stop_event.is_set():
                 break
-
-            if not is_market_open(market):
-                continue
-
-            positions = self.tracker.get_positions(market=market)
-            if not positions:
+            candidates = [
+                pos for pos in positions
+                if pos["market"].strip().upper() == market
+                and _execution_status(pos) == "armed"
+            ]
+            if not candidates or not is_market_open(market):
                 continue
 
             trader = self._get_cached_trader(market)
             cycle_started = time.monotonic()
             reconcile_holdings = self._holding_check_due(market, cycle_started)
-            if reconcile_holdings:
-                self._last_holding_check[market] = cycle_started
-            for pos in positions:
-                if self._stop_event.is_set():
+            holding_read_failed = False
+            for pos in candidates:
+                if self._stop_event.wait(self.config.request_interval_seconds):
                     break
-
+                ticker = pos["ticker"]
                 try:
-                    ticker = str(pos.get("ticker", "") or "")
-                    stop_loss = float(pos.get("stop_loss", 0.0))
-                except (AttributeError, TypeError, ValueError, OverflowError):
-                    # One malformed persisted record must not abort the cycle
-                    # and leave every later position unchecked.
-                    logger.error("[Stop-Loss] Skipping malformed tracked record: %r", pos)
+                    quote = trader.get_current_price(ticker)
+                    current_price = fresh_quote(quote)
+                except Exception:
+                    self._record_read_failure(market, ticker, "missing, invalid or stale price")
                     continue
-                if not ticker or not math.isfinite(stop_loss) or stop_loss <= 0:
-                    continue
+                self._read_failures.pop((market, ticker, "missing, invalid or stale price"), None)
 
-                if self.config.request_interval_seconds > 0:
-                    time.sleep(self.config.request_interval_seconds)
-
-                try:
-                    price_info = trader.get_current_price(ticker)
-                except Exception as exc:
-                    logger.warning("[Stop-Loss] Error fetching current price for %s %s: %s", market, ticker, exc)
-                    continue
-
-                if not price_info or not isinstance(price_info, dict):
-                    continue
-
-                # A malformed quote must not abort this market's entire
-                # watcher cycle and leave subsequent positions unprotected.
-                try:
-                    current_price = float(price_info.get("current_price", 0.0))
-                except (TypeError, ValueError, OverflowError):
-                    logger.warning(
-                        "[Stop-Loss] Invalid current price for %s %s: %r",
-                        market, ticker, price_info.get("current_price"),
-                    )
-                    continue
-                if not math.isfinite(current_price) or current_price <= 0:
-                    logger.warning(
-                        "[Stop-Loss] Nonpositive or nonfinite current price for %s %s",
-                        market, ticker,
-                    )
-                    continue
-
-                stop_hit = current_price <= stop_loss
+                stop_hit = current_price <= float(pos["stop_loss"])
                 if not stop_hit and not reconcile_holdings:
                     continue
 
                 try:
-                    holding_qty = self._validated_holding_quantity(
-                        trader.get_holding_quantity(ticker)
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "[Stop-Loss] Holding quantity is UNKNOWN for %s %s; "
-                        "blocking automatic SELL: %s",
-                        market,
-                        ticker,
-                        exc,
-                    )
-                    continue
+                    holding_qty = self._validated_holding_quantity(trader.get_holding_quantity(ticker))
+                except Exception:
+                    holding_qty = None
+                    logger.exception("Stop-loss holdings inquiry failed for %s %s", market, ticker)
                 if holding_qty is None:
-                    logger.error(
-                        "[Stop-Loss] Invalid holding quantity for %s %s; "
-                        "blocking automatic SELL and tracker removal",
-                        market, ticker,
-                    )
+                    holding_read_failed = True
+                    self._record_read_failure(market, ticker, "holdings unknown")
                     continue
+                self._read_failures.pop((market, ticker, "holdings unknown"), None)
 
                 if holding_qty == 0:
-                    logger.info(
-                        "[Stop-Loss] %s %s has 0 holding quantity; clearing from tracking",
-                        market,
-                        ticker,
-                    )
-                    self.tracker.remove_position(
-                        market, ticker, expected_updated_at=pos.get("updated_at"),
-                        expected_record=pos,
-                    )
+                    self.tracker.remove_position(market, ticker, expected_record=pos)
                     continue
-
                 if stop_hit:
-                    # Price/holdings inquiries can take seconds. A concurrent
-                    # BUY or operator stop-level edit may replace the snapshot
-                    # while those broker calls are running. Do not liquidate
-                    # against a stale threshold or an invalidated record.
-                    latest = self.tracker.get_positions(market=market)
-                    # Compare the full persisted snapshot, not only the
-                    # threshold and updated_at. Legacy records can lack
-                    # updated_at; a concurrent edit must invalidate the
-                    # in-flight quote/holdings decision before broker submit.
-                    if not any(current == pos for current in latest):
-                        logger.warning(
-                            "[Stop-Loss] Skipping stale or quarantined protection for %s %s",
-                            market, ticker,
-                        )
-                        continue
-                    key = self.tracker._key(market, ticker)
-                    now_mono = time.monotonic()
-                    last_attempt = self._last_trigger_attempt.get(key, 0.0)
-                    if now_mono - last_attempt < 15.0:
-                        logger.debug(
-                            "[Stop-Loss] %s %s sell in backoff cooldown (%.1fs < 15.0s); skipping",
-                            market, ticker, now_mono - last_attempt,
-                        )
-                        continue
-                    self._last_trigger_attempt[key] = now_mono
-                    logger.warning(
-                        "[Stop-Loss Triggered] %s %s current price (%s) reached stop_loss (%s). Executing automatic SELL.",
-                        market,
-                        ticker,
-                        current_price,
-                        stop_loss,
-                    )
-                    action_result = self._trigger_sell(market, ticker, current_price, pos)
-                    triggered_results.append(action_result)
+                    result = self._trigger_sell(market, ticker, current_price, pos, quote=quote)
+                    if result is not None:
+                        results.append(result)
 
-        return triggered_results
+            if reconcile_holdings and not holding_read_failed:
+                self._last_holding_check[market] = cycle_started
+        return results
+
+    def _record_read_failure(self, market: str, ticker: str, reason: str) -> None:
+        key = (market, ticker, reason)
+        failures = self._read_failures.get(key, 0) + 1
+        self._read_failures[key] = failures
+        logger.critical("%s %s %s; stop-loss unavailable", market, ticker, reason)
+        if failures >= 3:
+            self._stop_with_error("%s %s %s on three consecutive reads", market, ticker, reason)
 
     @staticmethod
     def _is_no_position_result(account_result: Any) -> bool:
@@ -719,105 +818,135 @@ class StopLossWatcher:
         return quantity
 
     def _trigger_sell(
-        self, market: str, ticker: str, current_price: float, pos: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Dispatch an automated stop-loss SELL signal."""
-        identity_material = "|".join(
-            (
-                market,
-                ticker,
-                str(pos.get("created_at") or ""),
-                str(pos.get("entry_price") or ""),
-                str(pos.get("stop_loss") or ""),
+        self,
+        market: str,
+        ticker: str,
+        current_price: float,
+        pos: dict[str, Any],
+        *,
+        quote: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Share a durable, one-shot submission boundary across trigger callers."""
+        if self._stop_event.is_set() or not math.isfinite(current_price):
+            return None
+        if quote is None:
+            # A direct trigger has no poll observation to reuse.
+            try:
+                trader = self._get_cached_trader(market)
+                quote = trader.get_current_price(ticker)
+                holding = self._validated_holding_quantity(trader.get_holding_quantity(ticker))
+            except Exception:
+                logger.critical("%s %s direct stop-loss inputs unavailable", market, ticker, exc_info=True)
+                return None
+            if holding is None or holding <= 0:
+                logger.critical("%s %s direct stop-loss has no verified open position", market, ticker)
+                return None
+        try:
+            current_price = fresh_quote(quote)
+        except ValueError:
+            logger.critical("%s %s quote unavailable before stop-loss submission", market, ticker)
+            return None
+        if not current_price <= float(pos["stop_loss"]):
+            return None
+        try:
+            claimed = self.tracker.claim_sell(market, ticker, pos, self._stop_event)
+        except Exception:
+            self._stop_with_error(
+                "%s %s durable claim failed; broker reconciliation required",
+                market, ticker, exc_info=True,
             )
-        )
-        signal_digest = hashlib.sha256(identity_material.encode("utf-8")).hexdigest()[:20]
-        signal_id = f"stop_loss_{market}_{ticker}_{signal_digest}"
-        signal_payload = {
-            "signal_id": signal_id,
-            "type": "SELL",
-            "signal_type": "SELL",
-            "market": market,
-            "ticker": ticker,
-            "company_name": pos.get("company_name", ticker),
-            "price": current_price,
-            "stop_loss": pos.get("stop_loss"),
-            "sell_reason": "stop_loss",
-        }
-        signal = parse_signal_payload(signal_payload)
+            return None
+        if claimed is None:
+            return None
+        # Admission is ordered against request_stop without holding either
+        # lock across broker I/O. A claim left here is deliberately unresolved.
+        with self._activity_lock:
+            admitted = not self._stop_event.is_set()
+        if not admitted:
+            logger.critical("%s %s stopped after durable claim; broker reconciliation required", market, ticker)
+            return None
 
         try:
+            fresh_quote(quote)
+        except ValueError:
+            self._stop_with_error(
+                "%s %s quote expired during durable claim; broker reconciliation required",
+                market, ticker,
+            )
+            return None
+
+        signal_id = f"stop_loss_{market}_{ticker}_{claimed['execution']['position_id']}"
+        outcome = {
+            "market": market,
+            "ticker": ticker,
+            "current_price": current_price,
+            "stop_loss": pos["stop_loss"],
+        }
+        try:
+            signal = parse_signal_payload({
+                "signal_id": signal_id,
+                "type": "SELL",
+                "signal_type": "SELL",
+                "market": market,
+                "ticker": ticker,
+                "company_name": pos.get("company_name", ticker),
+                "price": current_price,
+                "stop_loss": pos["stop_loss"],
+                "sell_reason": "stop_loss",
+                "timestamp": quote["quoted_at"].isoformat(),
+                "valid_until": quote_expiry(quote).isoformat(),
+            })
             result = asyncio.run(self.dispatcher.dispatch(signal, allow_queue=False))
-            logger.info(
-                "[Stop-Loss Sell Result] %s %s -> status=%s message=%s",
-                market,
-                ticker,
-                result.status,
-                result.message,
-            )
-            trader = self._get_cached_trader(market)
-            # In multi-account setups, if the sell executed on holding accounts
-            # and other accounts were already satisfied or had no position,
-            # or if 0 shares remain across accounts, protection is safely dropped.
-            all_accounts_clean = (
-                bool(result.accounts)
-                and any(
-                    a.status == "executed"
-                    or (a.status == "skipped" and getattr(a, "previous_status", None) == "executed")
+            order_ids = [
+                order_id for order_id in [result.order_no, *(a.order_id for a in result.accounts)]
+                if self._has_order_id(order_id)
+            ]
+            accepted = bool(order_ids) and (
+                all(
+                    self._has_order_id(a.order_id) if a.status == "executed"
+                    else self._is_no_position_result(a)
                     for a in result.accounts
                 )
-                and all(
-                    a.status == "executed"
-                    or (a.status == "skipped" and getattr(a, "previous_status", None) == "executed")
-                    or self._is_no_position_result(a)
-                    for a in result.accounts
-                )
+                if result.accounts else result.status == "executed"
             )
-            if result.status in {"executed", "partial_success"} or all_accounts_clean:
-                # Broker acceptance, duplicate suppression, and an account's
-                # "not held" message do not establish that *all* accounts are
-                # flat. Preserve the durable watcher until a fresh aggregate
-                # holdings inquiry confirms exactly zero shares.
-                try:
-                    remaining_qty = self._validated_holding_quantity(
-                        trader.get_holding_quantity(ticker)
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        "[Stop-Loss] Keeping protection for %s %s: "
-                        "post-order holdings cannot be verified: %s",
-                        market, ticker, exc,
-                    )
-                else:
-                    if remaining_qty == 0:
-                        self.tracker.remove_position(
-                            market, ticker, expected_updated_at=pos.get("updated_at"),
-                            expected_record=pos,
-                        )
-                        self._last_trigger_attempt.pop(
-                            self.tracker._key(market, ticker), None
-                        )
-                    else:
-                        logger.warning(
-                            "[Stop-Loss] Keeping protection for %s %s after "
-                            "SELL (remaining=%s; order acceptance is not a fill)",
-                            market, ticker, remaining_qty,
-                        )
-            return {
-                "market": market,
-                "ticker": ticker,
-                "current_price": current_price,
-                "stop_loss": pos.get("stop_loss"),
-                "status": result.status,
-                "message": result.message,
-            }
-        except Exception as exc:
-            logger.exception("[Stop-Loss Sell Failed] %s %s: %s", market, ticker, exc)
-            return {
-                "market": market,
-                "ticker": ticker,
-                "current_price": current_price,
-                "stop_loss": pos.get("stop_loss"),
-                "status": "failed",
-                "error": str(exc),
-            }
+            self.tracker.record_sell_result(market, ticker, claimed, order_ids, accepted=accepted)
+        except (Exception, asyncio.CancelledError) as exc:
+            self._stop_with_error(
+                "%s %s submission or result persistence failed; broker reconciliation required",
+                market, ticker, exc_info=True,
+            )
+            return dict(outcome, status="failed", error=str(exc))
+
+        if not accepted:
+            self._stop_with_error(
+                "%s %s has no confirmed order or account outcome is incomplete (%s); "
+                "broker reconciliation required", market, ticker, result.status,
+            )
+        else:
+            logger.critical(
+                "%s %s stop fired (order IDs %s); verify terminal orders and holdings "
+                "before re-arming; broker reconciliation required",
+                market, ticker, order_ids,
+            )
+        if result.status in ("executed", "partial_success"):
+            self._report_post_order_holdings(market, ticker)
+        return dict(outcome, status=result.status, message=result.message)
+
+    @staticmethod
+    def _has_order_id(value: Any) -> bool:
+        return isinstance(value, str) and bool(value.strip())
+
+    def _report_post_order_holdings(self, market: str, ticker: str) -> None:
+        # A balance, including a flat snapshot, cannot prove that an order
+        # is terminal. Keep the claim while operators reconcile both.
+        try:
+            remaining = self._validated_holding_quantity(
+                self._get_cached_trader(market).get_holding_quantity(ticker)
+            )
+        except Exception:
+            remaining = None
+            logger.exception("Post-order holdings inquiry failed for %s %s", market, ticker)
+        if remaining is None:
+            logger.critical("Post-order holdings unknown for %s %s; claim retained", market, ticker)
+        else:
+            logger.info("Post-order holdings for %s %s: %s; claim retained", market, ticker, remaining)

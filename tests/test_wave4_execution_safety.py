@@ -1001,36 +1001,28 @@ def test_watcher_cycle_skips_malformed_record_and_checks_rest(tmp_path):
     import json as _json
     from unittest.mock import MagicMock, patch
 
-    from trading.stop_loss_watcher import StopLossWatcher, StopLossWatcherConfig
+    from datetime import datetime, timezone
+
+    from trading.stop_loss_watcher import StopLossTracker, StopLossWatcher, StopLossWatcherConfig
 
     tracker_file = tmp_path / "tracker.json"
-    tracker_file.write_text(
-        _json.dumps(
-            {
-                "KR:BAD": {"market": "KR", "ticker": "BAD", "stop_loss": "not-a-number"},
-                "KR:005930": {
-                    "market": "KR",
-                    "ticker": "005930",
-                    "stop_loss": 70000.0,
-                    "entry_price": 72000.0,
-                },
-            }
-        ),
-        encoding="utf-8",
-    )
+    tracker = StopLossTracker(tracker_file)
+    tracker.record_position("KR", "005930", 70000, entry_price=72000)
+    records = _json.loads(tracker_file.read_text(encoding="utf-8"))
+    records["KR:BAD"] = {"market": "KR", "ticker": "BAD", "stop_loss": "not-a-number"}
+    tracker_file.write_text(_json.dumps(records), encoding="utf-8")
     config = StopLossWatcherConfig(
         enabled=True, request_interval_seconds=0.0, storage_path=tracker_file
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 71000}
+    mock_trader.get_current_price.return_value = {
+        "current_price": 71000, "quoted_at": datetime.now(timezone.utc),
+    }
     mock_trader.get_holding_quantity.return_value = 5
 
     dispatcher = MagicMock()
-    watcher = StopLossWatcher(dispatcher, config)
-    watcher.tracker = __import__(
-        "trading.stop_loss_watcher", fromlist=["StopLossTracker"]
-    ).StopLossTracker(tracker_file)
+    watcher = StopLossWatcher(dispatcher, config, tracker=tracker)
     watcher._get_trader = MagicMock(return_value=mock_trader)
 
     with patch("trading.stop_loss_watcher.is_market_open", return_value=True):

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,6 +16,10 @@ from trading.stop_loss_watcher import (
     StopLossWatcherConfig,
     TrackedPosition,
 )
+
+
+def _quote(price):
+    return {"current_price": price, "quoted_at": datetime.now(timezone.utc)}
 
 
 def test_stop_loss_watcher_config_defaults():
@@ -190,7 +195,7 @@ def test_stop_loss_watcher_triggers_sell_when_price_crosses_stop_loss(tmp_path, 
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 69500}  # Below 70000
+    mock_trader.get_current_price.return_value = _quote(69500)  # Below 70000
     mock_trader.get_holding_quantity.return_value = 10
 
     dispatcher = MagicMock()
@@ -234,7 +239,7 @@ def test_stop_loss_watcher_clears_zero_holding_position(tmp_path, monkeypatch):
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 165.0}
+    mock_trader.get_current_price.return_value = _quote(165.0)
     mock_trader.get_holding_quantity.return_value = 0  # Already sold out!
 
     dispatcher = MagicMock()
@@ -271,7 +276,7 @@ def test_stop_loss_watcher_blocks_sell_when_holding_is_unknown(tmp_path):
         storage_path=tracker_file,
     )
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 69000}
+    mock_trader.get_current_price.return_value = _quote(69000)
     mock_trader.get_holding_quantity.side_effect = RuntimeError("KIS balance unavailable")
 
     dispatcher = MagicMock()
@@ -312,13 +317,18 @@ def test_stop_loss_signal_id_is_stable_for_same_tracked_position(tmp_path):
         tracker=tracker,
     )
 
+    trader = MagicMock()
+    trader.get_current_price.return_value = _quote(169)
+    trader.get_holding_quantity.return_value = 5
+    watcher._get_cached_trader = MagicMock(return_value=trader)
     watcher._trigger_sell("US", "AAPL", 169.0, pos)
     watcher._trigger_sell("US", "AAPL", 168.0, pos)
 
     first_signal = dispatcher.dispatch.call_args_list[0].args[0]
-    second_signal = dispatcher.dispatch.call_args_list[1].args[0]
-    assert first_signal.raw["signal_id"] == second_signal.raw["signal_id"]
-    assert tracker.get_position("US", "AAPL") is not None
+    dispatcher.dispatch.assert_awaited_once()
+    saved = tracker.get_position("US", "AAPL")["execution"]
+    assert first_signal.raw["signal_id"] == f"stop_loss_US_AAPL_{saved['position_id']}"
+    assert saved["fired"] is True
 
 
 def test_stop_loss_watcher_skips_balance_inquiry_until_stop_hit_or_interval(tmp_path):
@@ -334,7 +344,7 @@ def test_stop_loss_watcher_skips_balance_inquiry_until_stop_hit_or_interval(tmp_
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 72000}  # Above stop
+    mock_trader.get_current_price.return_value = _quote(72000)  # Above stop
     mock_trader.get_holding_quantity.return_value = 10
 
     dispatcher = MagicMock()
@@ -357,7 +367,7 @@ def test_stop_loss_watcher_skips_balance_inquiry_until_stop_hit_or_interval(tmp_
     dispatcher.dispatch.assert_not_called()
 
     # Once the stop is hit, holdings are verified before selling
-    mock_trader.get_current_price.return_value = {"current_price": 69000}
+    mock_trader.get_current_price.return_value = _quote(69000)
     dispatcher.dispatch = AsyncMock(
         return_value=DispatchResult("executed", "Order executed", "SELL", "KR")
     )
@@ -380,7 +390,7 @@ def test_multi_account_stop_loss_retains_tracking_when_non_holding_account_fails
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 14090.0}
+    mock_trader.get_current_price.return_value = _quote(14090.0)
     mock_trader.get_holding_quantity.return_value = 695
 
     # Multi-account dispatch outcome: Account A executed, Account B failed because stock was not in portfolio
@@ -435,7 +445,7 @@ def test_multi_account_stop_loss_retains_tracking_when_duplicate_suppressed_behi
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 14090.0}
+    mock_trader.get_current_price.return_value = _quote(14090.0)
     mock_trader.get_holding_quantity.return_value = 695
 
     # On a subsequent check: Account A suppressed duplicate (previously executed), Account B not in portfolio
@@ -570,7 +580,7 @@ def test_dispatcher_update_stop_loss_tracking_retains_with_non_holding_accounts(
     assert tracker.get_position("KR", "252990") is not None
 
 
-def test_stop_loss_watcher_cooldown_prevents_immediate_retrigger_storm(tmp_path):
+def test_stop_loss_watcher_failed_order_prevents_retrigger_storm(tmp_path):
     tracker_file = tmp_path / "stop_loss_test.json"
     tracker = StopLossTracker(tracker_file)
     tracker.record_position("KR", "252990", 15000.0, entry_price=15780.0)
@@ -582,10 +592,10 @@ def test_stop_loss_watcher_cooldown_prevents_immediate_retrigger_storm(tmp_path)
     )
 
     mock_trader = MagicMock()
-    mock_trader.get_current_price.return_value = {"current_price": 14090.0}
+    mock_trader.get_current_price.return_value = _quote(14090.0)
     mock_trader.get_holding_quantity.return_value = 100
 
-    # Broker returns failed or deferred (e.g., broker rate limit)
+    # The watcher cannot prove that this failure preceded submission.
     dispatch_res = DispatchResult("failed", "Broker busy", "SELL", "KR")
 
     dispatcher = MagicMock()
@@ -602,7 +612,7 @@ def test_stop_loss_watcher_cooldown_prevents_immediate_retrigger_storm(tmp_path)
         assert len(res1) == 1
         assert dispatcher.dispatch.call_count == 1
 
-        # 2nd cycle immediately after should be suppressed by cooldown (15s)
+        # The unknown result blocks subsequent cycles independently of elapsed time.
         res2 = watcher.check_stop_loss_once()
         assert len(res2) == 0
         assert dispatcher.dispatch.call_count == 1
@@ -610,7 +620,7 @@ def test_stop_loss_watcher_cooldown_prevents_immediate_retrigger_storm(tmp_path)
 
 
 @pytest.mark.parametrize("remaining", [0, 2, None, float("nan"), -1])
-def test_stop_loss_watcher_requires_valid_post_order_flat_balance(
+def test_stop_loss_watcher_requires_terminal_order_even_with_flat_balance(
     tmp_path, remaining
 ):
     tracker_file = tmp_path / "stop_loss_test.json"
@@ -625,7 +635,8 @@ def test_stop_loss_watcher_requires_valid_post_order_flat_balance(
         return_value=DispatchResult("executed", "order accepted", "SELL", "KR")
     )
     trader = MagicMock()
-    trader.get_holding_quantity.return_value = remaining
+    trader.get_current_price.return_value = _quote(69000)
+    trader.get_holding_quantity.side_effect = [10, remaining]
     watcher = StopLossWatcher(
         dispatcher,
         StopLossWatcherConfig(enabled=True, storage_path=tracker_file),
@@ -635,7 +646,8 @@ def test_stop_loss_watcher_requires_valid_post_order_flat_balance(
 
     result = watcher._trigger_sell("KR", "005930", 69000.0, pos)
     assert result["status"] == "executed"
-    assert (tracker.get_position("KR", "005930") is None) is (remaining == 0)
+    assert [call.args[0] for call in trader.get_holding_quantity.call_args_list] == ["005930"] * 2
+    assert tracker.get_position("KR", "005930")["execution"]["fired"] is True
 
 
 @pytest.mark.parametrize("quantity", [None, float("nan"), float("inf"), -1])
@@ -649,7 +661,7 @@ def test_stop_loss_watcher_invalid_pre_order_holdings_block_sell(
     dispatcher = MagicMock()
     dispatcher.dispatch = AsyncMock()
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 165.0}
+    trader.get_current_price.return_value = _quote(165.0)
     trader.get_holding_quantity.return_value = quantity
     watcher = StopLossWatcher(
         dispatcher,
@@ -675,9 +687,7 @@ def test_invalid_quote_does_not_abort_other_stop_loss_positions(
     tracker.record_position("KR", "222222", 90, entry_price=100)
 
     trader = MagicMock()
-    trader.get_current_price.side_effect = lambda ticker: {
-        "current_price": invalid_price if ticker == "111111" else 80
-    }
+    trader.get_current_price.side_effect = lambda ticker: _quote(invalid_price if ticker == "111111" else 80)
     trader.get_holding_quantity.return_value = 0
     dispatcher = MagicMock()
     dispatcher.dispatch = AsyncMock()
@@ -738,7 +748,7 @@ def test_stop_loss_watcher_oversized_persisted_price_does_not_abort_other_positi
         encoding="utf-8",
     )
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 80}
+    trader.get_current_price.return_value = _quote(80)
     trader.get_holding_quantity.return_value = 0
     dispatcher = MagicMock()
     dispatcher.dispatch = AsyncMock()
@@ -779,7 +789,7 @@ def test_malformed_persisted_market_record_does_not_block_other_stop_losses(
         encoding="utf-8",
     )
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 80}
+    trader.get_current_price.return_value = _quote(80)
     trader.get_holding_quantity.return_value = 0
     dispatcher = MagicMock()
     dispatcher.dispatch = AsyncMock()
@@ -838,7 +848,7 @@ def test_corrupt_stop_loss_ticker_cannot_redirect_order_or_block_valid_position(
         encoding="utf-8",
     )
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 80}
+    trader.get_current_price.return_value = _quote(80)
     trader.get_holding_quantity.return_value = 0
     dispatcher = MagicMock()
     dispatcher.dispatch = AsyncMock()
@@ -860,18 +870,14 @@ def test_corrupt_stop_loss_ticker_cannot_redirect_order_or_block_valid_position(
     dispatcher.dispatch.assert_not_called()
 
 
-def test_rearming_stop_loss_replaces_corrupt_same_key_record(tmp_path):
+def test_rearming_stop_loss_preserves_corrupt_same_key_record(tmp_path):
     tracker_path = tmp_path / "tracker.json"
     tracker = StopLossTracker(tracker_path)
     tracker_path.write_text(json.dumps({"KR:111111": None}), encoding="utf-8")
 
     tracker.record_position("KR", "111111", 90, entry_price=100)
 
-    repaired = tracker.get_position("KR", "111111")
-    assert repaired["market"] == "KR"
-    assert repaired["ticker"] == "111111"
-    assert repaired["stop_loss"] == 90
-    assert repaired["created_at"]
+    assert json.loads(tracker_path.read_text(encoding="utf-8")) == {"KR:111111": None}
 
 
 @pytest.mark.parametrize(
@@ -945,7 +951,7 @@ def test_stop_loss_watcher_does_not_sell_against_replaced_stop_level(tmp_path):
     tracker.record_position("US", "AAPL", 90, entry_price=100)
 
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 85}
+    trader.get_current_price.return_value = _quote(85)
 
     def concurrent_stop_edit(_ticker):
         # The original stop is hit, but the operator changes the threshold
@@ -981,7 +987,7 @@ def test_legacy_zero_holding_rearm_cannot_erase_new_stop(tmp_path, monkeypatch):
     path.write_text(json.dumps({"US:AAPL": legacy}), encoding="utf-8")
 
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 100}
+    trader.get_current_price.return_value = _quote(100)
 
     def rearm_during_holding_check(_ticker):
         tracker.record_position("US", "AAPL", 70, entry_price=100)
@@ -1004,7 +1010,7 @@ def test_legacy_zero_holding_rearm_cannot_erase_new_stop(tmp_path, monkeypatch):
 
 
 def test_legacy_post_sell_rearm_cannot_erase_new_stop(tmp_path):
-    """An accepted SELL plus a zero balance cannot delete a concurrent re-registration."""
+    """A registration while an order might be open cannot reset or delete its claim."""
     path = tmp_path / "stop_loss.json"
     tracker = StopLossTracker(path)
     tracker.record_position("US", "AAPL", 90, entry_price=100)
@@ -1023,7 +1029,14 @@ def test_legacy_post_sell_rearm_cannot_erase_new_stop(tmp_path):
         tracker.record_position("US", "AAPL", 70, entry_price=100)
         return 0
 
-    trader.get_holding_quantity.side_effect = rearm_after_order
+    trader.get_current_price.return_value = _quote(85)
+
+    def holdings(ticker):
+        if not dispatcher.dispatch.called:
+            return 10
+        return rearm_after_order(ticker)
+
+    trader.get_holding_quantity.side_effect = holdings
     watcher = StopLossWatcher(
         dispatcher,
         StopLossWatcherConfig(enabled=True, storage_path=path),
@@ -1033,7 +1046,10 @@ def test_legacy_post_sell_rearm_cannot_erase_new_stop(tmp_path):
 
     result = watcher._trigger_sell("US", "AAPL", 85, legacy)
     assert result["status"] == "executed"
-    assert tracker.get_position("US", "AAPL")["stop_loss"] == 70
+    assert [call.args[0] for call in trader.get_holding_quantity.call_args_list] == ["AAPL"] * 2
+    saved = tracker.get_position("US", "AAPL")
+    assert saved["stop_loss"] == 90
+    assert saved["execution"]["fired"] is True
 
 
 def test_remove_legacy_record_cas_accepts_unchanged_snapshot(tmp_path):
@@ -1076,7 +1092,7 @@ def test_legacy_inflight_record_edit_blocks_stale_stop_loss_sell(tmp_path, monke
     path.write_text(json.dumps({"US:AAPL": legacy}), encoding="utf-8")
 
     trader = MagicMock()
-    trader.get_current_price.return_value = {"current_price": 85}
+    trader.get_current_price.return_value = _quote(85)
 
     def edit_during_balance_check(_ticker):
         # Stop threshold and updated_at stay identical; other persisted

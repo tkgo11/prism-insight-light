@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -11,11 +13,11 @@ from trading.stop_loss_watcher import StopLossTracker, StopLossWatcher, StopLoss
 
 
 @pytest.mark.parametrize(
-    "remaining,should_exist",
-    [(3, True), (0, False)],
+    "remaining",
+    [3, 0],
 )
-def test_watcher_strategy_partial_execution_requires_verified_flat(
-    tmp_path, monkeypatch, remaining, should_exist
+def test_watcher_strategy_partial_execution_retains_claim_until_terminal(
+    tmp_path, monkeypatch, remaining
 ):
     path = tmp_path / "positions.json"
     tracker = StopLossTracker(path)
@@ -35,15 +37,14 @@ def test_watcher_strategy_partial_execution_requires_verified_flat(
         tracker=tracker,
     )
 
-    class FakeTrader:
-        def get_holding_quantity(self, ticker):
-            assert ticker == "AAPL"
-            return remaining
-
-    monkeypatch.setattr(watcher, "_get_cached_trader", lambda market: FakeTrader())
+    trader = Mock()
+    trader.get_current_price.return_value = {"current_price": 80, "quoted_at": datetime.now(timezone.utc)}
+    trader.get_holding_quantity.side_effect = [10, remaining]
+    monkeypatch.setattr(watcher, "_get_cached_trader", lambda market: trader)
     outcome = watcher._trigger_sell("US", "AAPL", 80, snapshot)
     assert outcome["status"] == "executed"
-    assert (tracker.get_position("US", "AAPL") is not None) is should_exist
+    assert [call.args[0] for call in trader.get_holding_quantity.call_args_list] == ["AAPL"] * 2
+    assert tracker.get_position("US", "AAPL")["execution"]["fired"] is True
 
 
 def test_watcher_preserves_protection_when_balance_query_fails(
@@ -66,11 +67,10 @@ def test_watcher_preserves_protection_when_balance_query_fails(
         tracker=tracker,
     )
 
-    class FailingTrader:
-        def get_holding_quantity(self, ticker):
-            raise TimeoutError("balance unavailable")
-
-    monkeypatch.setattr(watcher, "_get_cached_trader", lambda market: FailingTrader())
+    trader = Mock()
+    trader.get_current_price.return_value = {"current_price": 80, "quoted_at": datetime.now(timezone.utc)}
+    trader.get_holding_quantity.side_effect = [10, TimeoutError("balance unavailable")]
+    monkeypatch.setattr(watcher, "_get_cached_trader", lambda market: trader)
     outcome = watcher._trigger_sell("KR", "005930", 80, snapshot)
     assert outcome["status"] == "executed"
     assert tracker.get_position("KR", "005930") is not None
