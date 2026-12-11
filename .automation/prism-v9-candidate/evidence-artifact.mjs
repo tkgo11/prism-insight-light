@@ -5,20 +5,21 @@ const sha1 = x => typeof x==='string' && /^[a-f0-9]{40}$/.test(x);
 const sha256 = x => typeof x==='string' && /^[a-f0-9]{64}$/.test(x);
 const nonempty = x => typeof x==='string' && x.trim().length>0;
 const TESTS=Object.freeze([
-  'validates state and rejects wrong sha, stale base, malformed inventory',
-  'duplicate fails, HELD supersession requires explicit prior hash and new run',
-  'self-asserted PASS including booleans and reused IDs is unsupported',
-  'historical evidence is not current and held is revisitable',
-  'CAS and append-only history, lock and metadata lag fail closed',
-  'interrupted code execution classifies before, after, partial and complete, with stable restart',
-  'checkpoint restart requires released lock and actual matching content',
-  'stable restart and deterministic explicitly independent alternative after repeated stall',
-  'actual synthetic git tree and tampered inventory',
-  'CLI rejects merge and malformed or missing files without side effects',
+  'rejects replay in identical scope even with a different run ID',
+  'rejects cross-round replay and malformed history',
+  'fresh ID remains untrusted',
+  'rejects sparse execution history instead of silently skipping missing entries',
+  'rejects duplicate historical execution IDs even for a fresh artifact',
+  'rejects inherited execution IDs in historical records',
+  'rejects inherited artifact fields even when values match expected scope',
+  'rejects inherited expected scope fields even when values match',
+  'rejects argv serialization spoofing, holes and accessor entries',
+  'rejects coercible non-string spec IDs without invoking conversion',
+  'rejects accessor-backed artifact and scope fields without invoking getters',
 ]);
 const specs=Object.freeze({
   'git-head-v1':Object.freeze({argv:Object.freeze(['git','rev-parse','HEAD']),kind:'head'}),
-  'engine-tests-v1':Object.freeze({argv:Object.freeze(['node','--test','--test-reporter=tap','.automation/prism-upstream-sync/tools/prototype-v7/tests/maintenance-engine.test.mjs']),kind:'tap'}),
+  'engine-tests-v1':Object.freeze({argv:Object.freeze(['node','--test','--test-reporter=tap','.automation/prism-v9-candidate/tests/replay.test.mjs']),kind:'tap'}),
 });
 const ownData = (obj,key) => Object.hasOwn(Object.getOwnPropertyDescriptor(obj,key) ?? {},'value');
 function fail(message){throw Error(message);}
