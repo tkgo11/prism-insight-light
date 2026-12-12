@@ -808,11 +808,10 @@ def test_config_resolves_yaml_then_env_overrides():
 
 
 def test_config_rejects_invalid_env_values():
-    config = SignalSafetyConfig.resolve(
-        env={"SIGNAL_MAX_AGE_BUY_SECONDS": "-5", "SIGNAL_PRICE_DEVIATION_BUY": "abc"}
-    )
-    assert config.max_age_buy_seconds == 900.0
-    assert config.buy_price_deviation == 0.10
+    with pytest.raises(ValueError, match="SIGNAL_MAX_AGE_BUY_SECONDS.*-5"):
+        SignalSafetyConfig.resolve(env={"SIGNAL_MAX_AGE_BUY_SECONDS": "-5"})
+    with pytest.raises(ValueError, match="SIGNAL_PRICE_DEVIATION_BUY.*abc"):
+        SignalSafetyConfig.resolve(env={"SIGNAL_PRICE_DEVIATION_BUY": "abc"})
 
 
 # ---------------------------------------------------------------------------

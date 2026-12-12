@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..config_paths import configured_runtime_dir
+from ..config_validation import numeric, boolean
 from ..domestic import AsyncTradingContext
 from ..execution_outcome import classify_broker_result
 from ..file_lock import FileLock, fsync_parent_directory
@@ -45,32 +46,17 @@ def strategy_name(payload: dict[str, Any] | None) -> str:
 
 
 def number(payload: dict[str, Any], key: str, default: float = 0.0) -> float:
-    value = payload.get(key, default)
-    if value in (None, ""):
-        return default
-    return float(value)
-
+    return numeric(payload.get(key, default), f"signal_strategy.{key}", minimum=-float("inf"))
 
 def positive_number(payload: dict[str, Any], key: str, default: float = 0.0) -> float:
     value = number(payload, key, default)
     if not math.isfinite(value) or value < 0:
-        raise ValueError(f"signal_strategy.{key} must be 0 or greater")
+        raise ValueError(f"signal_strategy.{key}: {payload.get(key)!r}; allowed: 0 or greater")
     return value
 
 
 def boolean_value(payload: dict[str, Any], key: str, default: bool) -> bool:
-    value = payload.get(key, default)
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    normalized = str(value).strip().lower()
-    if normalized in {"1", "true", "yes", "y", "on"}:
-        return True
-    if normalized in {"0", "false", "no", "n", "off"}:
-        return False
-    raise ValueError(f"signal_strategy.{key} must be a boolean")
-
+    return boolean(payload.get(key, default), f"signal_strategy.{key}")
 
 def string_list(
     payload: dict[str, Any], key: str, default: list[str] | tuple[str, ...]
@@ -91,7 +77,7 @@ def string_list(
 def fraction_value(payload: dict[str, Any], key: str, default: float) -> float:
     value = number(payload, key, default)
     if not math.isfinite(value) or value < 0 or value > 1:
-        raise ValueError(f"signal_strategy.{key} must be between 0 and 1")
+        raise ValueError(f"signal_strategy.{key}: {payload.get(key)!r}; allowed: between 0 and 1")
     return value
 
 
@@ -109,8 +95,8 @@ def profit_bands_value(payload: dict[str, Any]) -> dict[float, float]:
     for raw_profit, raw_fraction in raw_bands.items():
         if isinstance(raw_profit, bool):
             raise ValueError("signal_strategy.profit_bands keys must be finite numbers")
-        profit = float(raw_profit)
-        fraction = float(raw_fraction)
+        profit = numeric(raw_profit, "signal_strategy.profit_bands threshold", minimum=-float("inf"))
+        fraction = numeric(raw_fraction, f"signal_strategy.profit_bands[{raw_profit!r}]", maximum=1)
         if not math.isfinite(profit):
             raise ValueError("signal_strategy.profit_bands keys must be finite")
         if not math.isfinite(fraction) or fraction < 0 or fraction > 1:

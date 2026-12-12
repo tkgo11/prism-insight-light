@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Optional, Dict, List, Any
 
 from . import yaml_compat as yaml
+from .config_validation import load_config
 from .config_paths import active_kis_config_path
 pytz_spec = importlib.util.find_spec("pytz")
 if pytz_spec is not None:
@@ -76,8 +77,7 @@ logger = logging.getLogger(__name__)
 
 # Load configuration file (use same config as domestic)
 CONFIG_FILE = active_kis_config_path()
-with open(CONFIG_FILE, encoding="UTF-8") as f:
-    _cfg = yaml.safe_load(f)
+_cfg = load_config(CONFIG_FILE)
 
 # Timezones
 US_EASTERN = pytz.timezone('US/Eastern')

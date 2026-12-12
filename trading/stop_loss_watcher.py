@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config_paths import runtime_file_path
+from .config_validation import numeric, boolean
 from .domestic import DomesticStockTrading, MultiAccountDomesticStockTrading
 from .file_lock import FileLock, fsync_parent_directory
 from .market_hours import is_market_open
@@ -51,54 +52,25 @@ class StopLossWatcherConfig:
     storage_path: Path = field(default_factory=default_stop_loss_positions_path)
 
     def __post_init__(self) -> None:
-        # Clamp non-finite timing values: Event.wait(inf)/sleep(nan) raise
-        # OverflowError/ValueError, which would silently kill the watcher
-        # thread. Covers every construction path (from_mapping, CLI flags).
-        if not math.isfinite(self.poll_seconds) or self.poll_seconds <= 0:
-            object.__setattr__(self, "poll_seconds", 5.0)
-        if not math.isfinite(self.request_interval_seconds) or self.request_interval_seconds < 0:
-            object.__setattr__(self, "request_interval_seconds", 0.2)
-        if (
-            not math.isfinite(self.holding_check_interval_seconds)
-            or self.holding_check_interval_seconds < 0
-        ):
-            object.__setattr__(self, "holding_check_interval_seconds", 60.0)
+        numeric(self.poll_seconds, "stop_loss_watcher.poll_seconds", exclusive=True)
+        numeric(self.request_interval_seconds, "stop_loss_watcher.request_interval_seconds")
+        numeric(self.holding_check_interval_seconds, "stop_loss_watcher.holding_check_interval_seconds")
 
     @classmethod
     def from_mapping(cls, payload: dict[str, Any] | None) -> "StopLossWatcherConfig":
-        if not payload or not isinstance(payload, dict):
-            return cls()
-        enabled = _as_enabled(payload.get("enabled"), default=False)
-        try:
-            poll_seconds = float(payload.get("poll_seconds", 5.0))
-            if poll_seconds <= 0:
-                poll_seconds = 5.0
-        except (TypeError, ValueError, OverflowError):
-            poll_seconds = 5.0
-
-        try:
-            request_interval = float(payload.get("request_interval_seconds", 0.2))
-            if request_interval < 0:
-                request_interval = 0.2
-        except (TypeError, ValueError, OverflowError):
-            request_interval = 0.2
-
-        try:
-            holding_check_interval = float(payload.get("holding_check_interval_seconds", 60.0))
-            if holding_check_interval < 0:
-                holding_check_interval = 60.0
-        except (TypeError, ValueError, OverflowError):
-            holding_check_interval = 60.0
-
-        storage_raw = payload.get("storage_path")
-        storage_path = Path(storage_raw) if storage_raw else default_stop_loss_positions_path()
-
+        if payload is None:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise ValueError(f"stop_loss_watcher: {payload!r}; allowed: mapping")
+        storage = payload.get("storage_path", default_stop_loss_positions_path())
+        if not isinstance(storage, (str, Path)) or not str(storage).strip():
+            raise ValueError(f"stop_loss_watcher.storage_path: {storage!r}; allowed: non-empty path")
         return cls(
-            enabled=enabled,
-            poll_seconds=poll_seconds,
-            request_interval_seconds=request_interval,
-            holding_check_interval_seconds=holding_check_interval,
-            storage_path=storage_path,
+            enabled=boolean(payload.get("enabled", False), "stop_loss_watcher.enabled"),
+            poll_seconds=numeric(payload.get("poll_seconds", 5.0), "stop_loss_watcher.poll_seconds", exclusive=True),
+            request_interval_seconds=numeric(payload.get("request_interval_seconds", 0.2), "stop_loss_watcher.request_interval_seconds"),
+            holding_check_interval_seconds=numeric(payload.get("holding_check_interval_seconds", 60.0), "stop_loss_watcher.holding_check_interval_seconds"),
+            storage_path=Path(storage),
         )
 
 

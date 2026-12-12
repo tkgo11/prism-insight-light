@@ -8,6 +8,7 @@ import importlib.util
 from pathlib import Path
 
 from .config_paths import active_kis_config_path
+from .config_validation import load_config
 
 holidays_spec = importlib.util.find_spec("holidays")
 if holidays_spec is not None:
@@ -95,11 +96,7 @@ def _config_path() -> Path:
 
 
 def get_trading_mode() -> str:
-    try:
-        with open(_config_path(), encoding="utf-8") as handle:
-            config = yaml.safe_load(handle) or {}
-    except FileNotFoundError:
-        return "real"
+    config = load_config(_config_path())
     return str(config.get("default_mode", "real")).strip().lower() or "real"
 
 
