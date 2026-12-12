@@ -5,6 +5,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
+from webui.errors import require_success
 
 from webui.routes.guards import get_urlencoded_form, require_csrf_token
 from webui.services.dry_run_service import simulate_dispatch
@@ -62,6 +63,7 @@ async def simulate_form(request: Request):
             }
         else:
             simulation_result = simulate_dispatch(decoded_payload)
+    require_success(simulation_result)
     return templates.TemplateResponse(
         request,
         "dry_run.html",
@@ -77,4 +79,4 @@ async def simulate_form(request: Request):
 def simulate(body: DryRunRequest):
     """Retain the JSON simulator endpoint for automated tooling."""
 
-    return simulate_dispatch(body.payload)
+    return require_success(simulate_dispatch(body.payload))

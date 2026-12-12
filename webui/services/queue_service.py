@@ -91,4 +91,3 @@ def summarize_queue(path: Path | None = None) -> dict[str, Any]:
         }
     except Exception as exc:  # noqa: BLE001 - safe UI diagnostic
         return _empty_summary(path, ok=False, error=mask_text(str(exc)))
-

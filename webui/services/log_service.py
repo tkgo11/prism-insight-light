@@ -35,5 +35,5 @@ def tail_log(name: str = "subscriber", *, max_lines: int = 100, max_bytes: int =
         lines = text.splitlines()[-max_lines:]
         masked = [mask_text(line, os.environ) for line in lines]
         return {"ok": True, "name": name, "path_label": path.name, "lines": masked, "error": None}
-    except Exception as exc:  # noqa: BLE001 - safe UI diagnostic
-        return {"ok": False, "name": name, "path_label": path.name, "lines": [], "error": mask_text(str(exc), os.environ)}
+    except Exception:  # noqa: BLE001 - safe UI diagnostic
+        raise

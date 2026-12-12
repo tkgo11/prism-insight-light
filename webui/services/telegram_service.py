@@ -44,5 +44,5 @@ def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: i
                 }
             )
         return {"ok": True, "channel": selected_channel, "items": items, "error": None}
-    except Exception as exc:  # noqa: BLE001 - safe UI diagnostic
-        return {"ok": False, "channel": channel or "default", "items": [], "error": mask_text(str(exc))}
+    except Exception:  # noqa: BLE001 - safe UI diagnostic
+        raise
