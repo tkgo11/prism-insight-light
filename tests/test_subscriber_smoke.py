@@ -240,6 +240,7 @@ def test_web_ui_flag_runs_alongside_subscriber(monkeypatch):
         "--log-file",
         "",
         "--dry-run",
+        "--disable-telegram-poller",
     ])
 
     assert len(launched) == 1
@@ -487,6 +488,7 @@ def test_main_cancels_streaming_pull_on_sigint(monkeypatch):
         "--log-file",
         "",
         "--dry-run",
+        "--disable-telegram-poller",
     ])
 
     assert result_timeouts == [1, 10, None]
@@ -589,6 +591,7 @@ def test_main_shutdown_completes_when_streaming_pull_future_is_cancelled(monkeyp
         "--subscription-id", "subscription",
         "--log-file", "",
         "--dry-run",
+        "--disable-telegram-poller",
     ])
 
     assert "queue-stop" in shutdown_order
