@@ -1,6 +1,6 @@
 import json
 
-from webui.services.queue_service import summarize_queue
+from webui.services.queue_service import MAX_QUEUE_BYTES, summarize_queue
 
 
 def test_summarize_missing_queue_is_safe(tmp_path):
@@ -80,7 +80,7 @@ def test_summarize_queue_bounds_displayed_items(tmp_path):
 
 def test_summarize_queue_rejects_oversized_file(tmp_path):
     queue = tmp_path / "queue.json"
-    queue.write_bytes(b"[" + b" " * (1024 * 1024) + b"]")
+    queue.write_bytes(b"[" + b" " * MAX_QUEUE_BYTES + b"]")
 
     result = summarize_queue(queue)
 

@@ -4,7 +4,10 @@ All broker calls are mocked; never access a real or demo KIS account.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import json
+from datetime import datetime, timezone
 
 import pytest
 
@@ -289,8 +292,6 @@ async def test_queued_single_account_strategy_uses_pinned_account(
 
     monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
     replay = dispatcher(monkeypatch, tmp_path)
-    assert (await replay.dispatch(signal())).status == "queued"
-    persisted = replay.queue._load()[0]
     resolved = {"account_key": "vps:primary:01", "name": "primary", "product": "01"}
     monkeypatch.setattr("trading.dispatch.ka.resolve_account", lambda **kwargs: resolved)
     captured = []
@@ -299,9 +300,140 @@ async def test_queued_single_account_strategy_uses_pinned_account(
             captured.append((trading_mode, trader_kwargs))
             return SimpleNamespace(status="executed", message="mock accepted")
     monkeypatch.setattr(replay, "_resolve_strategy", lambda order: FakeStrategy())
+    assert (await replay.dispatch(signal())).status == "queued"
+    persisted = replay.queue._load()[0]
     monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
     result = await replay.execute_queued_signal({
         **persisted.signal, "__prism_queue_context": persisted.execution_context,
     })
     assert result.status == "executed"
     assert captured == [("demo", {"account_key": resolved["account_key"], "product_code": "01"})]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multi", [False, True])
+async def test_queued_order_reports_removed_strategy(monkeypatch, tmp_path, multi):
+    from trading.strategies.cooldown import CooldownStrategyConfig
+
+    original = dispatcher(monkeypatch, tmp_path, multi=multi)
+    original.cooldown_config = CooldownStrategyConfig()
+    monkeypatch.setattr(
+        "trading.dispatch.ka.get_configured_accounts",
+        lambda **kwargs: [{"name": "test", "account_key": "vps:primary:01"}],
+    )
+    monkeypatch.setattr(
+        "trading.off_hours_queue.next_market_open",
+        lambda market: datetime(2000, 1, 1, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    assert (await original.dispatch(signal())).status == "queued"
+
+    replay = dispatcher(monkeypatch, tmp_path, multi=multi)
+    calls = []
+
+    async def execute(self, order, *, account=None):
+        calls.append(order)
+        return DispatchResult("executed", "mock accepted", order.signal_type, order.market)
+
+    monkeypatch.setattr(TradeDispatcher, "_execute_legacy_trade", execute)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    assert await asyncio.to_thread(replay.drain_due_orders) == 0
+    assert calls == []
+    assert replay.queue.failed_count() == 1
+    assert "strategy" in replay.queue._load()[0].failure_message.lower()
+
+
+@pytest.mark.asyncio
+async def test_partial_queue_drain_fences_completed_legs_with_live_dedupe_disabled(monkeypatch, tmp_path):
+    runtime = dispatcher(monkeypatch, tmp_path, multi=True)
+    monkeypatch.setattr(
+        "trading.dispatch.ka.get_configured_accounts",
+        lambda **kwargs: [
+            {"name": "first", "account_key": "vps:first:01"},
+            {"name": "second", "account_key": "vps:second:01"},
+        ],
+    )
+    monkeypatch.setattr(
+        "trading.off_hours_queue.next_market_open",
+        lambda market: datetime(2000, 1, 1, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    assert (await runtime.dispatch(signal())).status == "queued"
+
+    attempts = []
+    accepted = []
+
+    async def execute(order, *, account, **kwargs):
+        attempts.append(account["name"])
+        if account["name"] == "second" and attempts.count("second") == 1:
+            return DispatchResult("deferred", "no submission", order.signal_type, order.market)
+        accepted.append(account["name"])
+        return DispatchResult("executed", "mock accepted", order.signal_type, order.market)
+
+    monkeypatch.setattr(runtime, "_dispatch_serialized", execute)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    assert await asyncio.to_thread(runtime.drain_due_orders) == 0
+    assert await asyncio.to_thread(runtime.drain_due_orders) == 1
+    assert attempts == ["first", "second", "second"]
+    assert accepted == ["first", "second"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drained_before_redelivery", [False, True])
+@pytest.mark.parametrize("multi", [False, True])
+async def test_enqueue_ack_loss_cannot_resubmit_through_open_market_dispatch(
+    monkeypatch, tmp_path, drained_before_redelivery, multi,
+):
+    runtime = dispatcher(monkeypatch, tmp_path, multi=multi)
+    monkeypatch.setattr(
+        "trading.dispatch.ka.get_configured_accounts",
+        lambda **kwargs: [{"name": "test", "account_key": "vps:primary:01"}],
+    )
+    monkeypatch.setattr(
+        "trading.off_hours_queue.next_market_open",
+        lambda market: datetime(2000, 1, 1, tzinfo=timezone.utc),
+    )
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    assert (await runtime.dispatch(signal())).status == "queued"
+    calls = []
+
+    async def execute(self, order, *, account=None):
+        calls.append(order.ticker)
+        return DispatchResult("executed", "mock accepted", order.signal_type, order.market)
+
+    monkeypatch.setattr(TradeDispatcher, "_execute_legacy_trade", execute)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    if drained_before_redelivery:
+        assert await asyncio.to_thread(runtime.drain_due_orders) == 1
+
+    replay = await runtime.dispatch(signal())
+    assert replay.status == ("skipped" if drained_before_redelivery else "queued")
+    assert await asyncio.to_thread(runtime.drain_due_orders) == (0 if drained_before_redelivery else 1)
+    assert calls == ["005930"]
+
+
+@pytest.mark.asyncio
+async def test_queue_reports_legacy_entry_without_a_strategy_pin(monkeypatch, tmp_path):
+    runtime = dispatcher(monkeypatch, tmp_path)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    assert (await runtime.dispatch(signal())).status == "queued"
+    path = runtime.queue.storage_path
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data[0]["execution_context"].pop("strategy", None)
+    data[0]["execution_context"]["version"] = 2
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+    calls = []
+
+    async def execute(self, order, *, account=None):
+        calls.append(order.ticker)
+        return DispatchResult("executed", "mock accepted", order.signal_type, order.market)
+
+    monkeypatch.setattr(TradeDispatcher, "_execute_legacy_trade", execute)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    result = await runtime.execute_queued_signal({
+        **signal().raw, "__prism_queue_context": data[0]["execution_context"],
+    })
+    assert result.status == "failed"
+    assert "strategy was not recorded" in result.message
+    assert calls == []

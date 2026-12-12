@@ -475,7 +475,7 @@ def test_url_fetch_refreshes_expired_token_once(monkeypatch):
     monkeypatch.setattr(ka, "getTREnv", lambda: Env())
     monkeypatch.setattr(ka, "_getBaseHeader", lambda: {"authorization": f"Bearer token-{len(refreshes)}"})
     monkeypatch.setattr(ka, "isPaperTrading", lambda: False)
-    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda: refreshes.append("refresh"))
+    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda *args: refreshes.append("refresh"))
     monkeypatch.setattr(ka, "KIS_RATE_LIMIT_RETRY_ATTEMPTS", 3)
 
     def fake_get(url, headers, params, **kwargs):
@@ -512,7 +512,7 @@ def test_url_fetch_expired_token_retry_works_with_single_rate_limit_attempt(monk
     monkeypatch.setattr(ka, "getTREnv", lambda: Env())
     monkeypatch.setattr(ka, "_getBaseHeader", lambda: {"authorization": f"Bearer token-{len(refreshes)}"})
     monkeypatch.setattr(ka, "isPaperTrading", lambda: False)
-    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda: refreshes.append("refresh"))
+    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda *args: refreshes.append("refresh"))
     monkeypatch.setattr(ka, "KIS_RATE_LIMIT_RETRY_ATTEMPTS", 1)
 
     def fake_get(url, headers, params, **kwargs):
@@ -530,27 +530,20 @@ def test_url_fetch_expired_token_retry_works_with_single_rate_limit_attempt(monk
     assert len(calls) == 2
 
 
-def test_refresh_after_expired_token_discards_global_token_for_legacy_auth(monkeypatch):
-    discarded = []
+def test_refresh_after_expired_token_preserves_legacy_account_scope(monkeypatch):
     auth_calls = []
-    monkeypatch.setattr(
-        ka,
-        "_CURRENT_AUTH_CONTEXT",
-        {
-            "svr": "vps",
-            "product": "01",
-            "account_name": None,
-            "account_index": None,
-            "account_key": "vps:12345678:01",
-            "token_account_key": None,
-        },
-    )
-    monkeypatch.setattr(ka, "_discard_saved_token", lambda account_key=None: discarded.append(account_key))
+    context = {
+        "svr": "vps",
+        "product": "01",
+        "account_name": None,
+        "account_index": None,
+        "account_key": "vps:12345678:01",
+        "token_account_key": None,
+    }
     monkeypatch.setattr(ka, "auth", lambda **kwargs: auth_calls.append(kwargs))
 
-    ka._refresh_after_expired_token_response()
+    ka._refresh_after_expired_token_response(context, "Bearer rejected-token")
 
-    assert discarded == [None]
     assert auth_calls == [
         {
             "svr": "vps",
@@ -558,6 +551,7 @@ def test_refresh_after_expired_token_discards_global_token_for_legacy_auth(monke
             "account_name": None,
             "account_index": None,
             "account_key": "vps:12345678:01",
+            "_rejected_token": "rejected-token",
         }
     ]
 
@@ -666,7 +660,7 @@ def test_url_fetch_refreshes_http_200_expired_token_then_succeeds(monkeypatch):
     monkeypatch.setattr(ka, "getTREnv", lambda: Env())
     monkeypatch.setattr(ka, "_getBaseHeader", lambda: {"authorization": f"Bearer token-{len(refreshes)}"})
     monkeypatch.setattr(ka, "isPaperTrading", lambda: False)
-    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda: refreshes.append("refresh"))
+    monkeypatch.setattr(ka, "_refresh_after_expired_token_response", lambda *args: refreshes.append("refresh"))
     monkeypatch.setattr(ka, "KIS_RATE_LIMIT_RETRY_ATTEMPTS", 1)
 
     def fake_get(url, headers, params, **kwargs):

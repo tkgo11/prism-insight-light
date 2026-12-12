@@ -642,15 +642,8 @@ def test_aggregate_surfaces_live_order_no():
 def test_auth_lock_timeout_falls_back_to_disk_token(monkeypatch, tmp_path):
     _patch_kis_cfg(monkeypatch, tmp_path)
 
-    reads = {"count": 0}
-
-    def flaky_read(account_key=None):
-        reads["count"] += 1
-        # First read misses (forcing the issuance path); the post-timeout
-        # re-read finds the token the lock holder minted.
-        return "disk-token-value-1234" if reads["count"] > 1 else None
-
-    monkeypatch.setattr(ka, "read_token", flaky_read)
+    # The token appeared on disk while this process waited for the lock.
+    monkeypatch.setattr(ka, "read_token", lambda **kwargs: "disk-token-value-1234")
 
     class _TimeoutLock:
         def __enter__(self):
@@ -679,7 +672,7 @@ def test_auth_lock_timeout_without_disk_token_raises_token_request_error(
     monkeypatch, tmp_path
 ):
     _patch_kis_cfg(monkeypatch, tmp_path)
-    monkeypatch.setattr(ka, "read_token", lambda account_key=None: None)
+    monkeypatch.setattr(ka, "read_token", lambda **kwargs: None)
 
     class _TimeoutLock:
         def __enter__(self):
@@ -880,7 +873,7 @@ def test_drain_due_quarantines_malformed_signal_payload(tmp_path):
                     "created_at": "2024-01-01T00:00:00+00:00",
                 },
                 {
-                    "signal": {"type": "BUY", "ticker": "005930", "market": "KR"},
+                    "signal": {"type": "BUY", "ticker": "005930", "market": "KR", "price": 82000},
                     "execute_at": "2000-01-01T00:00:00+00:00",
                     "created_at": "2024-01-01T00:00:00+00:00",
                 },

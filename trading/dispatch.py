@@ -22,7 +22,7 @@ from .execution_outcome import classify_broker_result
 from .file_lock import FileLock
 from .market_hours import get_trading_mode, is_market_open, is_off_hours_order_available
 from .modes import normalize_trading_mode
-from .off_hours_queue import QUEUE_CONTEXT_KEY, OffHoursOrderQueue, QueueExecutionResult
+from .off_hours_queue import QUEUE_CONTEXT_KEY, OffHoursOrderQueue, QueuedSignal, QueueExecutionResult
 from .schema import SignalMessage, parse_signal_payload
 from .signal_sizing import SignalSizingError, adjusted_sell_fraction, configured_buy_budget, scaled_buy_amount
 from .signal_safety import (
@@ -364,6 +364,13 @@ class MultiAccountTradeDispatcher:
                 )
             return self._aggregate(signal, results)
 
+        context = {
+            "version": 3,
+            "multi_account": True,
+            "trading_mode": self.dispatcher.trading_mode,
+            "account_ids": [_account_id(account["account_key"]) for account in accounts],
+            "strategy": self.dispatcher._queue_strategy_name(signal),
+        }
         market_open = is_market_open(signal.market)
         can_submit_off_hours = (
             self.dispatcher.trading_mode == "real"
@@ -371,20 +378,15 @@ class MultiAccountTradeDispatcher:
         )
         if not market_open and not can_submit_off_hours:
             if allow_queue:
-                context = {
-                    "version": 2,
-                    "multi_account": True,
-                    "trading_mode": self.dispatcher.trading_mode,
-                    "account_ids": [_account_id(account["account_key"]) for account in accounts],
-                }
                 queued = self.dispatcher.queue.enqueue(signal, context)
+                delivery = self.dispatcher._queued_delivery_result(signal, queued)
                 for account in accounts:
                     results.append(
                         AccountDispatchResult(
                             account=account["name"],
                             account_id=_account_id(account["account_key"]),
-                            status="queued",
-                            message=f"Queued for {queued.execute_at}",
+                            status=delivery.status,
+                            message=delivery.message,
                         )
                     )
                 logger.info(
@@ -403,10 +405,18 @@ class MultiAccountTradeDispatcher:
                 )
             return self._aggregate(signal, results)
 
+        if allow_queue and self.dispatcher.queue.storage_path.exists():
+            existing = self.dispatcher.queue.find(signal, context)
+            if existing is not None:
+                return self.dispatcher._queued_delivery_result(signal, existing)
+
+        # A partial queue drain can retry the legs that did not submit.
+        # Fence each submitted leg even when live-signal dedupe is disabled.
+        dedupe = self.dispatcher.execution_dedupe or queued_context is not None
         for account in accounts:
             account_id = _account_id(account["account_key"])
             identity, aliases = execution_identities(signal.raw, account["account_key"])
-            if self.dispatcher.execution_dedupe:
+            if dedupe:
                 claimed, previous_status = await asyncio.to_thread(
                     self.ledger.claim, identity, aliases=aliases
                 )
@@ -438,7 +448,7 @@ class MultiAccountTradeDispatcher:
                 result = await self.dispatcher._dispatch_serialized(
                     signal, **serialized_kwargs
                 )
-                if self.dispatcher.execution_dedupe:
+                if dedupe:
                     if result.status == "deferred":
                         # The inner market re-check can still defer after the
                         # claim (an earlier account's workflow may straddle a
@@ -464,12 +474,12 @@ class MultiAccountTradeDispatcher:
                     result.status, result.message,
                 )
             except asyncio.CancelledError:
-                if self.dispatcher.execution_dedupe:
+                if dedupe:
                     self.ledger.finalize(identity, "unknown")
                 raise
             except Exception as exc:  # noqa: BLE001 - each account is an isolated boundary
                 error_message = f"{type(exc).__name__}: {str(exc)[:512]}"
-                if self.dispatcher.execution_dedupe:
+                if dedupe:
                     self.ledger.finalize(identity, "unknown")
                 results.append(
                     AccountDispatchResult(
@@ -610,6 +620,28 @@ class TradeDispatcher:
                 signal.market,
             )
 
+    def _single_account_queue_context(self, signal: SignalMessage, strategy: Any) -> dict[str, Any]:
+        return {
+            "version": 3,
+            "multi_account": False,
+            "trading_mode": self.trading_mode,
+            "account_scope": hashlib.sha256(
+                self._single_account_execution_selector(signal).encode("utf-8")
+            ).hexdigest(),
+            "account_id": self._resolved_single_account_id(signal),
+            "strategy": type(strategy).__name__ if strategy is not None else None,
+        }
+
+    @staticmethod
+    def _queued_delivery_result(signal: SignalMessage, item: QueuedSignal) -> DispatchResult:
+        if item.status == "completed":
+            status, message = "skipped", "Queued delivery was already processed"
+        elif item.status == "failed":
+            status, message = "failed", item.failure_message
+        else:
+            status, message = "queued", f"Queued for {item.execute_at}"
+        return DispatchResult(status, message, signal.signal_type, signal.market)
+
     async def _dispatch_serialized(
         self,
         signal: SignalMessage,
@@ -649,23 +681,14 @@ class TradeDispatcher:
             elif allow_queue:
                 queued_signal = await asyncio.to_thread(
                     self.queue.enqueue, signal,
-                    {
-                        "version": 2,
-                        "multi_account": False,
-                        "trading_mode": self.trading_mode,
-                        # Never persist the configured account name in plaintext.
-                        "account_scope": hashlib.sha256(
-                            self._single_account_execution_selector(signal).encode("utf-8")
-                        ).hexdigest(),
-                        "account_id": self._resolved_single_account_id(signal),
-                    },
+                    self._single_account_queue_context(signal, strategy),
                 )
                 logger.info(
                     "Queued %s-mode %s %s(%s) for %s",
                     self.trading_mode, signal.signal_type, signal.company_name,
                     signal.ticker, queued_signal.execute_at,
                 )
-                return DispatchResult("queued", f"Queued for {queued_signal.execute_at}", signal.signal_type, signal.market)
+                return self._queued_delivery_result(signal, queued_signal)
             else:
                 logger.warning(
                     "Deferred queued %s %s(%s) on %s market: no executable order window",
@@ -677,6 +700,13 @@ class TradeDispatcher:
                     signal.signal_type,
                     signal.market,
                 )
+
+        if allow_queue and self.queue.storage_path.exists():
+            existing = await asyncio.to_thread(
+                self.queue.find, signal, self._single_account_queue_context(signal, strategy),
+            )
+            if existing is not None:
+                return self._queued_delivery_result(signal, existing)
 
         # Receiver-side safety gate: re-validate freshness (live vs queued
         # TTLs) and re-check the signal price against a fresh KIS quote
@@ -880,6 +910,16 @@ class TradeDispatcher:
                 return DispatchResult("failed", "Queued account cannot be resolved; operator reconciliation required", signal.signal_type, signal.market)
             if queue_context.get("account_id") != resolved_account_id:
                 return DispatchResult("failed", "Queued KIS account identity changed; operator reconciliation required", signal.signal_type, signal.market)
+        if "strategy" not in queue_context:
+            return DispatchResult(
+                "failed", "Queued strategy was not recorded; operator reconciliation required",
+                signal.signal_type, signal.market,
+            )
+        if queue_context["strategy"] != self._queue_strategy_name(signal):
+            return DispatchResult(
+                "failed", "Queued strategy is no longer active; operator reconciliation required",
+                signal.signal_type, signal.market,
+            )
         try:
             async with _serialized_broker_workflow():
                 if isinstance(queue_context, dict) and queue_context.get("multi_account") is True:
@@ -997,6 +1037,12 @@ class TradeDispatcher:
                     result.signal_type, result.market, result.message,
                 )
                 return QueueExecutionResult("failed", result.message)
+            if any(
+                leg.previous_status in {"in_progress", "unknown"} for leg in result.accounts
+            ):
+                return QueueExecutionResult(
+                    "failed", "Queued account has an unresolved submission; operator reconciliation required",
+                )
             if result.status == "skipped":
                 # Skipped work (dedupe suppression, disabled/unconfigured
                 # targets) needs no retry — drop it without a failure label.
@@ -1049,6 +1095,10 @@ class TradeDispatcher:
         if signal.is_event and self.event_risk_off_config is not None:
             return EventRiskOffStrategy(config=self.event_risk_off_config)
         return None
+
+    def _queue_strategy_name(self, signal: SignalMessage) -> str | None:
+        strategy = self._resolve_strategy(signal)
+        return type(strategy).__name__ if strategy is not None else None
 
     def _resolve_strategy(self, signal: SignalMessage):
         if self.score_max_capital_config is not None and signal.is_trade:
