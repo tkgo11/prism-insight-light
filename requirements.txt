@@ -1,4 +1,4 @@
-cryptography>=50.0.0,<51.0.0
+cryptography>=51.0.0,<51.1.0
 google-cloud-pubsub>=2.18.0
 # Security floor for google-auth's transitive ASN.1 decoder dependency.
 pyasn1>=0.6.5,<0.7.0
@@ -9,6 +9,7 @@ pytz>=2024.1
 PyYAML>=6.0.1
 requests>=2.33.0,<3.0.0
 tenacity>=8.2.0
+Telethon>=1.42.0,<2.0.0
 fastapi>=0.111.0,<1.0.0
 jinja2>=3.1.0,<4.0.0
 uvicorn>=0.30.0,<1.0.0

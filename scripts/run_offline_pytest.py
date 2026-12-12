@@ -3,6 +3,7 @@ import ctypes
 import ctypes.util
 import errno
 import os
+import runpy
 import socket
 import sys
 
@@ -41,5 +42,4 @@ for family in (socket.AF_INET, socket.AF_INET6):
 print('OFFLINE_SECCOMP_ACTIVE: IPv4/IPv6/packet sockets denied, inherited by subprocesses', flush=True)
 os.environ['SIGNAL_FRESH_QUOTE_ENABLED'] = 'false'
 sys.path.insert(0, os.getcwd())
-import pytest
-raise SystemExit(pytest.main(sys.argv[1:]))
+runpy.run_module("pytest", run_name="__main__", alter_sys=True)
