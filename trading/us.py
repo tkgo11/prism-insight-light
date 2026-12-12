@@ -63,7 +63,7 @@ TRADING_DIR = Path(__file__).parent
 PROJECT_ROOT = TRADING_DIR.parent
 
 from . import kis_auth as ka
-from .buy_sizing import build_buy_sizing, resolve_buy_amount
+from .buy_sizing import affordable_whole_shares, build_buy_sizing, resolve_buy_amount
 from .execution_outcome import (
     PortfolioInquiryError,
     classify_broker_result,
@@ -719,8 +719,11 @@ class USStockTrading:
         if not price_info:
             return 0, {"requested_amount": amount}
 
-        current_price = price_info['current_price']
-        if current_price <= 0:
+        try:
+            current_price = float(price_info.get('current_price'))
+        except (TypeError, ValueError, OverflowError):
+            return 0, {"requested_amount": amount}
+        if not math.isfinite(current_price) or current_price <= 0:
             logger.error(f"[{ticker}] Invalid current price: ${current_price}")
             return 0, {"requested_amount": amount, "current_price": current_price}
 
@@ -735,7 +738,7 @@ class USStockTrading:
             resolved_exchange,
         )
 
-        quantity = math.floor(resolved_amount / current_price)
+        quantity = affordable_whole_shares(resolved_amount, current_price)
 
         if quantity == 0:
             logger.warning(f"[{ticker}] Price ${current_price:.2f} > Amount ${resolved_amount:.2f} - Cannot buy")
@@ -894,7 +897,9 @@ class USStockTrading:
                 'limit_price': limit_price,
                 'message': f'Invalid limit price: {limit_price}'
             }
-        limit_price = normalized_limit_price
+        limit_price = float(f"{normalized_limit_price:.2f}")
+        if limit_price <= 0:
+            return {"success": False, "quantity": 0, "message": "Limit price rounds to zero"}
 
         exchange = self._resolve_exchange_code(ticker, exchange)
         if not exchange:
@@ -904,7 +909,7 @@ class USStockTrading:
         amount, buy_info = self._resolve_orderable_usd(ticker, amount, limit_price, exchange)
 
         # Calculate quantity based on limit price
-        buy_quantity = math.floor(amount / limit_price)
+        buy_quantity = affordable_whole_shares(amount, limit_price)
 
         if buy_quantity <= 0:
             return {
@@ -1217,6 +1222,9 @@ class USStockTrading:
                 'message': 'Limit price is required for US reserved orders (market order not supported)'
             }
 
+        limit_price = float(f"{limit_price:.2f}")
+        if not math.isfinite(limit_price) or limit_price <= 0:
+            return {"success": False, "quantity": 0, "message": "Invalid rounded limit price"}
         exchange = self._resolve_exchange_code(ticker, exchange)
         if not exchange:
             return self._exchange_resolution_failure(ticker)
@@ -1229,7 +1237,7 @@ class USStockTrading:
         amount, buy_info = self._resolve_orderable_usd(ticker, amount, limit_price, exchange)
 
         # Calculate quantity based on limit price
-        buy_quantity = math.floor(amount / limit_price)
+        buy_quantity = affordable_whole_shares(amount, limit_price)
 
         if buy_quantity <= 0:
             return {
@@ -1653,8 +1661,8 @@ class USStockTrading:
                             effective_limit_price,
                             resolved_exchange,
                         )
-                        buy_quantity = math.floor(
-                            resolved_amount / effective_limit_price
+                        buy_quantity = affordable_whole_shares(
+                            resolved_amount, effective_limit_price
                         )
 
                         if buy_quantity <= 0:
