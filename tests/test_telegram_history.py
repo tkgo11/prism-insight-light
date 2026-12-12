@@ -73,8 +73,15 @@ def landing_page(monkeypatch):
 
     class Response:
         text = "<html>View in Telegram</html>"
+        content = text.encode()
 
         def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            yield self.content
+
+        def close(self):
             pass
 
     monkeypatch.setattr(requests.Session, "get", lambda *a, **kw: Response())
