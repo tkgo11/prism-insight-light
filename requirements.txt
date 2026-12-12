@@ -13,3 +13,8 @@ Telethon>=1.42.0,<2.0.0
 fastapi>=0.111.0,<1.0.0
 jinja2>=3.1.0,<4.0.0
 uvicorn>=0.30.0,<1.0.0
+# FastAPI 0.165.1 telemetry calls the pre-1.46 logger API positionally.
+# CI 47375845671 passed with this pair; 47386768250 failed with 1.46.0.
+# Remove the cap after upstream compatibility is verified.
+opentelemetry-api>=1.45.3,<1.46.0
+opentelemetry-sdk>=1.45.3,<1.46.0
