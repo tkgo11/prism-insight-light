@@ -17,16 +17,25 @@ from trading.strategies import common
 @pytest.mark.parametrize("writer", ["execution_ledger", "off_hours_queue", "stop_loss", "strategy_state"])
 def test_atomic_state_writer_fsyncs_parent_directory_after_replace(tmp_path, monkeypatch, writer):
     """Fsyncing the temporary file alone cannot durably commit the rename."""
-    observed_directory_fsyncs = []
+    operations = []
     original_fsync = os.fsync
+    original_replace = os.replace
+    path = tmp_path / f"{writer}.json"
 
     def observe_fsync(fd):
-        if stat.S_ISDIR(os.fstat(fd).st_mode):
-            observed_directory_fsyncs.append(fd)
+        is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
+        if is_directory:
+            assert os.path.samestat(os.fstat(fd), path.parent.stat())
+        operations.append("directory fsync" if is_directory else "file fsync")
         return original_fsync(fd)
 
+    def observe_replace(src, dst):
+        assert os.fspath(dst) == os.fspath(path)
+        original_replace(src, dst)
+        operations.append("replace")
+
     monkeypatch.setattr(os, "fsync", observe_fsync)
-    path = tmp_path / f"{writer}.json"
+    monkeypatch.setattr(os, "replace", observe_replace)
 
     if writer == "execution_ledger":
         assert ExecutionLedger(path).claim("unique-signal") == (True, None)
@@ -38,7 +47,7 @@ def test_atomic_state_writer_fsyncs_parent_directory_after_replace(tmp_path, mon
         common.save_json(path, [{"kind": "cooldown", "created_at": "2026-11-02T00:00:00+00:00"}])
 
     assert path.exists()
-    assert observed_directory_fsyncs, f"{writer} did not fsync parent directory metadata"
+    assert operations == ["file fsync", "replace", "directory fsync"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX-only directory sync failure semantics")
