@@ -1,7 +1,10 @@
+import _socket
 import os
+import socket
 import sys
 import tempfile
 import textwrap
+from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
@@ -56,8 +59,114 @@ CONFIG_FILE.write_text(
 )
 
 
+_RESOLUTION_EVENTS = {
+    "socket.getaddrinfo",
+    "socket.gethostbyaddr",
+    "socket.gethostbyname",  # Also used by gethostbyname_ex.
+    "socket.getnameinfo",
+}
+_UNIX_STREAM = (getattr(socket, "AF_UNIX", None), socket.SOCK_STREAM, 0)
+_in_asyncio_self_pipe = ContextVar("in_asyncio_self_pipe", default=False)
+_socket_violations = pytest.StashKey[list[str]]()
+_active_socket_violations: list[str] | None = None
+
+
+def _deny_socket_operation(operation, detail):
+    violations = _active_socket_violations
+    if violations is not None:
+        message = (
+            f"PRISM_TESTS_OFFLINE=1 blocked {operation} {detail!r}. "
+            "Mock the network dependency in this test."
+        )
+        violations.append(message)
+        pytest.fail(message, pytrace=False)
+
+
+def _audit_socket_operation(event, args):
+    if _active_socket_violations is None:
+        return
+    if event == "socket.__new__":
+        if _in_asyncio_self_pipe.get() and args[1:] == _UNIX_STREAM:
+            return
+        _deny_socket_operation("socket creation", args[1:])
+    elif event in _RESOLUTION_EVENTS:
+        _deny_socket_operation(event, args)
+
+
+@pytest.fixture(scope="session")
+def _install_offline_socket_guard():
+    enabled = os.environ.get("PRISM_TESTS_OFFLINE") == "1"
+    if not enabled:
+        yield False
+        return
+
+    from asyncio.selector_events import BaseSelectorEventLoop
+
+    make_self_pipe = BaseSelectorEventLoop._make_self_pipe
+
+    def make_asyncio_self_pipe(loop):
+        # The selector loop uses an anonymous UNIX stream pair to wake itself
+        # from another thread (including in-process ASGI TestClient calls).
+        token = _in_asyncio_self_pipe.set(True)
+        try:
+            return make_self_pipe(loop)
+        finally:
+            _in_asyncio_self_pipe.reset(token)
+
+    # Audit events also cover C socket constructors and resolver aliases bound
+    # before the fixture. Native socketpair has no audit event of its own.
+    sys.addaudithook(_audit_socket_operation)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(BaseSelectorEventLoop, "_make_self_pipe", make_asyncio_self_pipe)
+        if hasattr(_socket, "socketpair"):
+            socketpair = _socket.socketpair
+
+            def guarded_socketpair(
+                family=_UNIX_STREAM[0] or socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, /
+            ):
+                pair = (family, kind, proto)
+                if not (_in_asyncio_self_pipe.get() and pair == _UNIX_STREAM):
+                    _deny_socket_operation("socketpair creation", pair)
+                return socketpair(*pair)
+
+            patch.setattr(_socket, "socketpair", guarded_socketpair)
+        yield True
+
+
 @pytest.fixture(autouse=True)
-def _isolated_runtime_dir(tmp_path, monkeypatch):
+def _offline_socket_guard(request, _install_offline_socket_guard):
+    global _active_socket_violations
+    if not _install_offline_socket_guard:
+        yield
+        return
+
+    violations = request.node.stash[_socket_violations] = []
+    _active_socket_violations = violations
+    try:
+        yield
+    finally:
+        _active_socket_violations = None
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_makereport(item, call):
+    report = yield
+    violations = item.stash.get(_socket_violations, None)
+    if violations:
+        message = violations[0]
+        violations.clear()
+        # A worker thread or broad exception handler can swallow the denial.
+        # Attribute the attempt to the owning test even in that case.
+        if message not in report.longreprtext:
+            report.longrepr = "\n".join(filter(None, (report.longreprtext, message)))
+        report.outcome = "failed"
+        if hasattr(report, "wasxfail"):
+            del report.wasxfail
+    return report
+
+
+@pytest.fixture(autouse=True)
+def _isolated_runtime_dir(tmp_path, monkeypatch, _offline_socket_guard):
     """Keep runtime state (ledgers, queues, locks) inside per-test temp dirs.
 
     Without this, tests would read and mutate the deployment ``runtime/``
