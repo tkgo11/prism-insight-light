@@ -114,18 +114,35 @@ def fetch_channel_posts(
     timeout: float = 10.0,
 ) -> list[TelegramChannelPost]:
     """Read public previews, falling back to a configured Telegram account."""
+
     if limit <= 0:
         return []
+
+    # Validate before allocating an owned session.
+    handle = normalize_channel_handle(channel)
+
     try:
         return _fetch_public_channel_posts(
-            channel, limit=limit, pages=pages, session=session, timeout=timeout,
+            handle,
+            limit=limit,
+            pages=pages,
+            session=session,
+            timeout=timeout,
         )
     except TelegramFetchError:
-        from .telegram_history import authenticated_history_configured, fetch_authenticated_history
+        from .telegram_history import (
+            authenticated_history_configured,
+            fetch_authenticated_history,
+        )
 
         if not authenticated_history_configured():
             raise
-        return fetch_authenticated_history(channel, limit=limit, timeout=timeout)
+
+        return fetch_authenticated_history(
+            handle,
+            limit=limit,
+            timeout=timeout,
+        )
 
 
 def _fetch_public_channel_posts(
@@ -136,56 +153,101 @@ def _fetch_public_channel_posts(
     session: requests.Session | None,
     timeout: float,
 ) -> list[TelegramChannelPost]:
-    client = session or requests.Session()
+    """Fetch public Telegram previews with safe pagination."""
+
+    client = session if session is not None else requests.Session()
+
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
             "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
         )
     }
-    handle = normalize_channel_handle(channel)
+
     collected: list[TelegramChannelPost] = []
     seen_ids: set[str] = set()
     before: str | None = None
 
-    for _ in range(max(pages, 1)):
-        request_url = _build_preview_request_url(handle, before=before)
-        try:
-            response = client.get(
-                request_url,
-                timeout=timeout,
-                headers=headers,
+    try:
+        for _ in range(max(pages, 1)):
+            request_url = _build_preview_request_url(
+                channel,
+                before=before,
             )
-            response.raise_for_status()
-        except requests.RequestException as exc:
-            raise TelegramFetchError(f"Failed to fetch Telegram channel preview: {request_url}") from exc
 
-        page_posts = extract_channel_posts(response.text, channel=handle)
-        if not page_posts:
-            if not collected:
-                raise TelegramFetchError(
-                    "No readable public posts were returned by Telegram. "
-                    "The channel may still exist but not expose its history on the web. "
-                    "Configure authenticated history with python -m trading.telegram_login "
-                    "to read it through a Telegram account."
+            try:
+                response = client.get(
+                    request_url,
+                    timeout=timeout,
+                    headers=headers,
                 )
-            break
+                response.raise_for_status()
+            except requests.RequestException as exc:
+                raise TelegramFetchError(
+                    f"Failed to fetch Telegram channel preview: {request_url}"
+                ) from exc
 
-        for post in page_posts:
-            if post.message_id and post.message_id not in seen_ids:
-                seen_ids.add(post.message_id)
-                collected.append(post)
-        if len(collected) >= limit:
-            break
+            page_posts = extract_channel_posts(
+                response.text,
+                channel=channel,
+            )
 
-        oldest_id = min((post.message_id for post in page_posts), key=int)
-        if before is not None and int(oldest_id) >= int(before):
-            break
-        before = oldest_id
+            if not page_posts:
+                if not collected:
+                    raise TelegramFetchError(
+                        "No readable public posts were returned by Telegram. "
+                        "The channel may still exist but not expose its history on the web. "
+                        "Configure authenticated history with python -m trading.telegram_login "
+                        "to read it through a Telegram account."
+                    )
 
-    # Telegram renders each page oldest first; pages themselves arrive newest first.
-    # Keep the latest bounded window, processed in chronological order.
-    return sorted(collected, key=lambda post: int(post.message_id))[-limit:]
+                break
+
+            for post in page_posts:
+                if post.message_id and post.message_id not in seen_ids:
+                    seen_ids.add(post.message_id)
+                    collected.append(post)
+
+            if len(collected) >= limit:
+                break
+
+            # Telegram pages may contain unordered posts.
+            # Only numeric IDs are valid pagination cursors.
+            numeric_ids = [
+                post.message_id
+                for post in page_posts
+                if post.message_id.isascii()
+                and post.message_id.isdecimal()
+            ]
+
+            if not numeric_ids:
+                break
+
+            next_before = min(numeric_ids, key=int)
+
+            # Prevent infinite pagination when Telegram does not advance.
+            if before is not None and int(next_before) >= int(before):
+                break
+
+            before = next_before
+
+        # Process the newest bounded window in chronological order.
+        # Non-numeric IDs are safely retained without raising ValueError.
+        collected.sort(
+            key=lambda post: (
+                int(post.message_id)
+                if post.message_id.isascii()
+                and post.message_id.isdecimal()
+                else -1
+            )
+        )
+
+        return collected[-limit:]
+
+    finally:
+        # Never close a session owned by the caller.
+        if session is None:
+            client.close()
 
 
 def extract_channel_posts(html: str, *, channel: str) -> list[TelegramChannelPost]:
@@ -251,6 +313,7 @@ def parse_signal_post(post: TelegramChannelPost) -> ParsedTelegramSignal | None:
     if post.published_at and "published_at" not in payload and "timestamp" not in payload:
         payload["published_at"] = post.published_at
     signal = parse_signal_payload(payload)
+    signal.from_telegram = True
     return ParsedTelegramSignal(post=post, payload=payload, signal=signal)
 
 
