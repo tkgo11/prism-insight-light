@@ -78,28 +78,25 @@ def resolve_buy_amount(
 
     percent = config.asset_percent or 0
     summary = account_summary or {}
-    total_assets = float(summary.get("total_eval_amount") or 0)
-    available_amount = float(summary.get("available_amount") or 0)
-    percent_amount = total_assets * percent / 100
+    try:
+        total_assets = float(summary.get("total_eval_amount") or 0)
+        available_amount = float(summary.get("available_amount") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if not all(math.isfinite(v) and v > 0 for v in (total_assets, available_amount, percent)):
+        logger.warning("Cannot resolve percent buy amount without positive verified assets and cash for %s", currency)
+        return 0.0
+    return min(total_assets * (percent / 100), available_amount)
 
-    if percent_amount <= 0:
-        logger.warning(
-            "Cannot resolve %.4g%% buy amount: total account assets are unavailable for %s; using configured fallback %.2f",
-            percent,
-            currency,
-            fallback_amount,
-        )
-        return float(fallback_amount)
 
-    if available_amount > 0 and percent_amount > available_amount:
-        logger.info(
-            "Capping %.4g%% buy amount %.2f %s to available balance %.2f %s",
-            percent,
-            percent_amount,
-            currency,
-            available_amount,
-            currency,
-        )
-        return available_amount
-
-    return percent_amount
+def affordable_whole_shares(amount: float, price: float) -> int:
+    """Floor share count, including floating point division boundary cases."""
+    if not (math.isfinite(amount) and math.isfinite(price)) or amount <= 0 or price <= 0:
+        return 0
+    ratio = amount / price
+    if not math.isfinite(ratio):
+        return 0
+    quantity = math.floor(ratio)
+    if quantity * price > amount:
+        quantity -= 1
+    return quantity
