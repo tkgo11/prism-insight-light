@@ -883,10 +883,8 @@ def test_rearming_stop_loss_replaces_corrupt_same_key_record(tmp_path):
     ],
 )
 def test_stop_loss_watcher_config_oversized_interval_is_safe(field, expected):
-    # float(10**400) raises OverflowError; a corrupt config must not crash
-    # watcher construction or leave its background safety thread unstarted.
-    config = StopLossWatcherConfig.from_mapping({field: 10 ** 400})
-    assert getattr(config, field) == expected
+    with pytest.raises(ValueError, match=field):
+        StopLossWatcherConfig.from_mapping({field: 10 ** 400})
 
 
 @pytest.mark.parametrize(

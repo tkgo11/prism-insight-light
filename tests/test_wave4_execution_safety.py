@@ -990,11 +990,10 @@ def test_partial_success_with_prior_executed_skip_is_processed(tmp_path, monkeyp
 def test_stop_loss_watcher_config_clamps_non_finite_timing():
     from trading.stop_loss_watcher import StopLossWatcherConfig
 
-    cfg = StopLossWatcherConfig(poll_seconds=float("inf"))
-    assert cfg.poll_seconds == 5.0
-    cfg = StopLossWatcherConfig(poll_seconds=float("nan"), request_interval_seconds=float("inf"))
-    assert cfg.poll_seconds == 5.0
-    assert cfg.request_interval_seconds == 0.2
+    with pytest.raises(ValueError, match="poll_seconds.*inf"):
+        StopLossWatcherConfig(poll_seconds=float("inf"))
+    with pytest.raises(ValueError, match="request_interval_seconds.*nan"):
+        StopLossWatcherConfig(request_interval_seconds=float("nan"))
 
 
 def test_watcher_cycle_skips_malformed_record_and_checks_rest(tmp_path):

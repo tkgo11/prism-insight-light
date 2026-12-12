@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Optional, Tuple
 
 from .buy_sizing import normalize_amount, normalize_percent
+from .config_validation import load_config
 from .config_paths import active_kis_config_path, runtime_file_path
 from .file_lock import FileLock
 
@@ -212,8 +213,7 @@ token_tmp = get_token_filename()
 # Store and manage app key, app secret, token, account number, etc., set to your own path and filename.
 # pip install PyYAML (package installation)
 config_file = str(active_kis_config_path())
-with open(config_file, encoding="UTF-8") as f:
-    _cfg = yaml.safe_load(f)
+_cfg = load_config(config_file)
 
 
 def _reject_boolean_buy_default(value: Any, key: str) -> Any:

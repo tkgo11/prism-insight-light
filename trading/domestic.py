@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, Dict, List, Any
 
 from . import yaml_compat as yaml
+from .config_validation import load_config
 from .config_paths import active_kis_config_path
 
 # Path to directory where current file is located
@@ -133,8 +134,7 @@ def align_krx_tick_price(price: float | int, method: str = "round") -> int:
 
 # Load configuration file
 CONFIG_FILE = active_kis_config_path()
-with open(CONFIG_FILE, encoding="UTF-8") as f:
-    _cfg = yaml.safe_load(f)
+_cfg = load_config(CONFIG_FILE)
 
 
 class DomesticStockTrading:

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..schema import SignalMessage
+from ..config_validation import numeric
 from ..signal_sizing import scaled_buy_amount
 from .common import (
     StrategyExecution,
@@ -32,8 +33,8 @@ def _score_bands(payload: dict[str, Any]) -> dict[int, float]:
     for raw_score, raw_weight in raw_bands.items():
         if isinstance(raw_score, bool):
             raise ValueError("signal_strategy.score_bands keys must be integers between 0 and 100")
-        score = float(raw_score)
-        weight = float(raw_weight)
+        score = numeric(raw_score, "signal_strategy.score_bands threshold", maximum=100)
+        weight = numeric(raw_weight, "signal_strategy.score_bands weight", maximum=1)
         if (
             not math.isfinite(score)
             or not score.is_integer()

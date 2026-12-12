@@ -16,6 +16,7 @@ from typing import Any
 from . import kis_auth as ka
 from . import yaml_compat as yaml
 from .config_paths import active_kis_config_path, runtime_file_path
+from .config_validation import load_config
 from .domestic import AsyncTradingContext, DomesticStockTrading
 from .execution_ledger import ExecutionLedger, execution_identities
 from .execution_outcome import classify_broker_result
@@ -1041,9 +1042,7 @@ class TradeDispatcher:
 
     @staticmethod
     def _load_runtime_config() -> dict[str, Any]:
-        with open(active_kis_config_path(), encoding="utf-8") as fh:
-            payload = yaml.safe_load(fh) or {}
-        return payload if isinstance(payload, dict) else {}
+        return load_config(active_kis_config_path())
 
     def _resolve_event_strategy(self, signal: SignalMessage) -> EventRiskOffStrategy | None:
         if signal.is_event and self.event_risk_off_config is not None:
