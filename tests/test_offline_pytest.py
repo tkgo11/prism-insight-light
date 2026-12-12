@@ -18,7 +18,7 @@ def test_offline_runner_fails_socket_attempts_in_individual_tests(tmp_path):
             """\
             import asyncio
             import socket
-            from _socket import getaddrinfo
+            from _socket import getaddrinfo, socketpair
             from concurrent.futures import ThreadPoolExecutor
 
             def test_inet_socket():
@@ -31,6 +31,10 @@ def test_offline_runner_fails_socket_attempts_in_individual_tests(tmp_path):
 
             def test_unix_socketpair():
                 for endpoint in socket.socketpair():
+                    endpoint.close()
+
+            def test_native_socketpair_alias():
+                for endpoint in socketpair():
                     endpoint.close()
 
             def test_resolution_in_worker():
@@ -63,8 +67,14 @@ def test_offline_runner_fails_socket_attempts_in_individual_tests(tmp_path):
     )
     output = result.stdout + result.stderr
     assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
-    assert "4 failed, 1 passed" in output, output
-    for name in ("inet_socket", "unix_socket", "unix_socketpair", "resolution_in_worker"):
+    assert "5 failed, 1 passed" in output, output
+    for name in (
+        "inet_socket",
+        "unix_socket",
+        "unix_socketpair",
+        "native_socketpair_alias",
+        "resolution_in_worker",
+    ):
         assert f"::test_{name}" in output, output
     for operation in ("socket creation", "socketpair creation", "socket.getaddrinfo"):
         assert f"PRISM_TESTS_OFFLINE=1 blocked {operation}" in output, output

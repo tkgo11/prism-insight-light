@@ -59,6 +59,7 @@ CONFIG_FILE.write_text(
 )
 
 
+_OFFLINE_TESTS = os.environ.get("PRISM_TESTS_OFFLINE") == "1"
 _RESOLUTION_EVENTS = {
     "socket.getaddrinfo",
     "socket.gethostbyaddr",
@@ -93,13 +94,7 @@ def _audit_socket_operation(event, args):
         _deny_socket_operation(event, args)
 
 
-@pytest.fixture(scope="session")
-def _install_offline_socket_guard():
-    enabled = os.environ.get("PRISM_TESTS_OFFLINE") == "1"
-    if not enabled:
-        yield False
-        return
-
+def _install_offline_socket_guard(config):
     from asyncio.selector_events import BaseSelectorEventLoop
 
     make_self_pipe = BaseSelectorEventLoop._make_self_pipe
@@ -113,30 +108,30 @@ def _install_offline_socket_guard():
         finally:
             _in_asyncio_self_pipe.reset(token)
 
-    # Audit events also cover C socket constructors and resolver aliases bound
-    # before the fixture. Native socketpair has no audit event of its own.
+    # Audit events cover C constructors and resolver aliases. Patch the native
+    # socketpair function before collection because it emits no audit event.
     sys.addaudithook(_audit_socket_operation)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(BaseSelectorEventLoop, "_make_self_pipe", make_asyncio_self_pipe)
-        if hasattr(_socket, "socketpair"):
-            socketpair = _socket.socketpair
+    patch = pytest.MonkeyPatch()
+    config.add_cleanup(patch.undo)
+    patch.setattr(BaseSelectorEventLoop, "_make_self_pipe", make_asyncio_self_pipe)
+    if hasattr(_socket, "socketpair"):
+        socketpair = _socket.socketpair
 
-            def guarded_socketpair(
-                family=_UNIX_STREAM[0] or socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, /
-            ):
-                pair = (family, kind, proto)
-                if not (_in_asyncio_self_pipe.get() and pair == _UNIX_STREAM):
-                    _deny_socket_operation("socketpair creation", pair)
-                return socketpair(*pair)
+        def guarded_socketpair(
+            family=_UNIX_STREAM[0] or socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, /
+        ):
+            pair = (family, kind, proto)
+            if not (_in_asyncio_self_pipe.get() and pair == _UNIX_STREAM):
+                _deny_socket_operation("socketpair creation", pair)
+            return socketpair(*pair)
 
-            patch.setattr(_socket, "socketpair", guarded_socketpair)
-        yield True
+        patch.setattr(_socket, "socketpair", guarded_socketpair)
 
 
 @pytest.fixture(autouse=True)
-def _offline_socket_guard(request, _install_offline_socket_guard):
+def _offline_socket_guard(request):
     global _active_socket_violations
-    if not _install_offline_socket_guard:
+    if not _OFFLINE_TESTS:
         yield
         return
 
@@ -179,6 +174,8 @@ def _isolated_runtime_dir(tmp_path, monkeypatch, _offline_socket_guard):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "asyncio: run async tests without requiring pytest-asyncio")
+    if _OFFLINE_TESTS:
+        _install_offline_socket_guard(config)
 
 
 def pytest_pyfunc_call(pyfuncitem):
