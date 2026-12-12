@@ -106,8 +106,8 @@ def get_trading_mode() -> str:
 def _coerce_now(now: datetime | None, tz: pytz.BaseTzInfo) -> datetime:
     if now is None:
         return datetime.now(tz)
-    if now.tzinfo is None:
-        return tz.localize(now)
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
     return now.astimezone(tz)
 
 
@@ -141,7 +141,7 @@ def is_market_open(market: str, *, now: datetime | None = None) -> bool:
         if not _is_kr_trading_day(current.date()):
             return False
         current_time = current.time()
-        return KR_MARKET_OPEN <= current_time <= time(15, 30)
+        return KR_MARKET_OPEN <= current_time < time(15, 30)
 
     if market == "US":
         current = _coerce_now(now, US_EASTERN)
