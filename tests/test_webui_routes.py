@@ -243,6 +243,12 @@ def test_telegram_landing_page_is_unavailable_in_api_and_form(monkeypatch):
         def raise_for_status(self):
             pass
 
+        def iter_content(self, chunk_size):
+            yield self.text.encode("utf-8")
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(telegram_fetch.requests.Session, "get", lambda *args, **kwargs: LandingPage())
     c = client()
     response = c.post("/telegram/api", headers=CSRF)

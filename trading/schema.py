@@ -11,6 +11,7 @@ from typing import Any
 
 SUPPORTED_SIGNAL_TYPES = {"BUY", "SELL", "EVENT"}
 SUPPORTED_MARKETS = {"KR", "US"}
+MAX_SIGNAL_BYTES = 256 * 1024
 
 
 def infer_market(ticker: str) -> str:
@@ -122,24 +123,38 @@ def load_signal_json(text: str | bytes) -> Any:
     Duplicate keys are rejected during both passes, including nested data.
     """
     try:
+        if len(text) > MAX_SIGNAL_BYTES or len(text.encode("utf-8") if isinstance(text, str) else text) > MAX_SIGNAL_BYTES:
+            raise SignalValidationError("Signal JSON exceeds size limit")
         exact = json.loads(
             text, object_pairs_hook=reject_duplicate_signal_keys, parse_float=Decimal
         )
-    except InvalidOperation as exc:
-        raise SignalValidationError("Invalid JSON numeric literal") from exc
+    except (InvalidOperation, RecursionError, UnicodeError, ValueError) as exc:
+        if isinstance(exc, (SignalValidationError, json.JSONDecodeError)):
+            raise
+        raise SignalValidationError("Invalid or excessively nested signal JSON") from exc
 
     def check_integer_tokens(value: Any) -> None:
         if isinstance(value, dict):
             for key, item in value.items():
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise SignalValidationError(f"Invalid numeric value for '{key}'")
                 if key in {"buy_score", "sell_denominator"} and isinstance(item, Decimal):
                     _as_int(item, field_name=key)
                 check_integer_tokens(item)
         elif isinstance(value, list):
             for item in value:
+                if isinstance(item, float) and not math.isfinite(item):
+                    raise SignalValidationError("Invalid numeric value in signal JSON")
                 check_integer_tokens(item)
 
-    check_integer_tokens(exact)
-    return json.loads(text, object_pairs_hook=reject_duplicate_signal_keys)
+    try:
+        check_integer_tokens(exact)
+        decoded = json.loads(text, object_pairs_hook=reject_duplicate_signal_keys)
+        # Reject lone surrogates even in unknown fields retained in raw.
+        json.dumps(decoded, ensure_ascii=False).encode("utf-8")
+    except (RecursionError, UnicodeError) as exc:
+        raise SignalValidationError("Invalid Unicode or excessively nested signal JSON") from exc
+    return decoded
 
 
 @dataclass(slots=True)
@@ -178,6 +193,9 @@ class SignalMessage:
 def parse_signal_payload(payload: dict[str, Any]) -> SignalMessage:
     if not isinstance(payload, dict):
         raise SignalValidationError("Signal payload must be a JSON object")
+
+    if "quantity" in payload:
+        raise SignalValidationError("Unsupported signal field 'quantity'")
 
     signal_type = _as_text(payload.get("type"), field_name="type").upper()
     if signal_type not in SUPPORTED_SIGNAL_TYPES:
