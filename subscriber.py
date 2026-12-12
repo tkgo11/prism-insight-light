@@ -11,6 +11,7 @@ import logging
 import logging.handlers
 import math
 import os
+import random
 import signal
 import subprocess
 import threading
@@ -34,6 +35,7 @@ from trading.signal_safety import (  # noqa: E402 - config env must load first
     SignalSafetyGate,
 )
 from trading.stop_loss_watcher import StopLossWatcher, StopLossWatcherConfig  # noqa: E402
+from pubsub_readiness import check_pubsub_readiness  # noqa: E402 - shared readiness helper
 
 LOGGER = logging.getLogger("subscriber")
 
@@ -82,6 +84,114 @@ def _positive_int_from_env(name: str, default: int) -> int:
         LOGGER.warning("Ignoring non-positive %s=%r; using %s", name, raw_value, default)
         return default
     return count
+class PubSubConfigurationError(RuntimeError):
+    """Permanent Pub/Sub client configuration failure (credentials, project, client init)."""
+
+
+_PUBSUB_AUTH_ERROR_NAMES = frozenset(
+    {
+        "PubSubConfigurationError",
+        "PermissionDenied",
+        "Unauthenticated",
+        "Forbidden",
+        "InvalidArgument",
+        "FailedPrecondition",
+        "NotFound",
+    }
+)
+_PUBSUB_TRANSIENT_ERROR_NAMES = frozenset(
+    {
+        "DeadlineExceeded",
+        "ServiceUnavailable",
+        "Aborted",
+        "InternalServerError",
+        "ResourceExhausted",
+        "Unknown",
+    }
+)
+
+
+def _pubsub_error_kind(exc: BaseException) -> str:
+    """Classify a Pub/Sub failure as an authorization/configuration or transient error."""
+
+    names = {cls.__name__ for cls in type(exc).__mro__}
+    if names & _PUBSUB_AUTH_ERROR_NAMES:
+        return "authorization"
+    if names & _PUBSUB_TRANSIENT_ERROR_NAMES:
+        return "transient"
+    return "transient"
+
+
+def _nonnegative_seconds_from_env(name: str, default: float) -> float:
+    """Read a duration that accepts zero as an explicit "disabled" value."""
+
+    raw_value = os.environ.get(name)
+    if raw_value in (None, ""):
+        return default
+    try:
+        seconds = float(raw_value)
+    except (TypeError, ValueError):
+        LOGGER.warning("Ignoring invalid %s=%r; using %s seconds", name, raw_value, default)
+        return default
+    if not math.isfinite(seconds) or seconds < 0:
+        LOGGER.warning("Ignoring invalid %s=%r; using %s seconds", name, raw_value, default)
+        return default
+    return seconds
+
+
+def _pubsub_backoff_seconds(
+    attempt: int,
+    *,
+    initial_seconds: float,
+    maximum_seconds: float,
+    multiplier: float,
+    jitter_seconds: float,
+) -> float:
+    """Return a bounded exponential backoff delay with additive jitter."""
+
+    exponent = min(max(attempt, 0), 32)
+    base = initial_seconds * (multiplier**exponent)
+    capped = min(base, maximum_seconds)
+    jitter = random.uniform(0.0, max(jitter_seconds, 0.0))
+    return min(capped + jitter, maximum_seconds + jitter_seconds)
+
+
+def _pubsub_authorization_error_message(
+    project_id: str,
+    subscription_id: str,
+    credentials_path: str | None,
+    exc: BaseException,
+) -> str:
+    """Build one actionable message for a non-retryable Pub/Sub failure."""
+
+    subscription_path = f"projects/{project_id}/subscriptions/{subscription_id}"
+    credentials_label = credentials_path or "$GOOGLE_APPLICATION_CREDENTIALS"
+    return (
+        f"Pub/Sub authorization failed for {subscription_path} "
+        f"({type(exc).__name__}: {exc}). Signal ingestion is paused in degraded mode "
+        "while the stop-loss watcher, order queue and Telegram poller stay running. "
+        f"Grant the service account behind {credentials_label} the "
+        "pubsub.subscriptions.consume permission on that subscription "
+        "(roles/pubsub.subscriber, or roles/pubsub.editor and above), and confirm "
+        "GCP_PROJECT_ID, GCP_PUBSUB_SUBSCRIPTION_ID and the credentials file all point "
+        "at the same project. Permission is re-checked automatically."
+    )
+
+
+def _future_finished(future) -> bool:
+    """Report whether a streaming-pull future has finished, without blocking."""
+
+    try:
+        future.result(timeout=0)
+    except TimeoutError:
+        return False
+    except KeyboardInterrupt:
+        raise
+    except CancelledError:
+        return True
+    except Exception:
+        return True
+    return True
 
 
 RAW_PUBSUB_LOGGER = logging.getLogger("subscriber.raw_pubsub")
@@ -888,7 +998,30 @@ def main(argv: list[str] | None = None) -> None:
     if args.credentials_path:
         os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = args.credentials_path
 
+    # Reconnect and recovery intervals stay configurable without adding another
+    # configuration dependency.
+    degraded_recheck_seconds = _nonnegative_seconds_from_env(
+        "PUBSUB_DEGRADED_RECHECK_SECONDS", 300.0
+    )
+    retry_initial_seconds = _positive_seconds_from_env(
+        "PUBSUB_RETRY_INITIAL_SECONDS", 1.0
+    )
+    retry_maximum_seconds = _positive_seconds_from_env(
+        "PUBSUB_RETRY_MAX_SECONDS", 60.0
+    )
+    retry_multiplier = _positive_seconds_from_env("PUBSUB_RETRY_MULTIPLIER", 2.0)
+    retry_jitter_seconds = _positive_seconds_from_env(
+        "PUBSUB_RETRY_JITTER_SECONDS", 1.0
+    )
+    readiness_timeout_seconds = _positive_seconds_from_env(
+        "PUBSUB_READINESS_TIMEOUT_SECONDS", 10.0
+    )
+    # A maximum smaller than the initial delay is legal; keep the first wait
+    # inside the configured ceiling.
+    retry_initial_seconds = min(retry_initial_seconds, retry_maximum_seconds)
+
     work_tracker = ActiveWorkTracker()
+    stop_event = threading.Event()
     web_ui_thread: threading.Thread | None = None
     web_ui_stop_event = threading.Event() if args.web_ui else None
     queue_path = Path(args.queue_path) if args.queue_path else default_queue_path()
@@ -930,30 +1063,155 @@ def main(argv: list[str] | None = None) -> None:
         seen_posts_path=Path(args.telegram_seen_posts_path) if args.telegram_seen_posts_path else None,
     )
 
-    credentials = None
-    if args.credentials_path:
-        from google.oauth2 import service_account
-
-        credentials = service_account.Credentials.from_service_account_file(args.credentials_path)
-
-    subscriber = pubsub_v1.SubscriberClient(credentials=credentials) if credentials else pubsub_v1.SubscriberClient()
-    subscription_path = subscriber.subscription_path(args.project_id, args.subscription_id)
-    LOGGER.info(
-        "Listening on %s (dry_run=%s, mode=%s, queue_path=%s, queue_poll_seconds=%s, raw_pubsub_log=%s)",
-        subscription_path,
-        args.dry_run,
-        dispatcher.trading_mode,
-        queue_path,
-        args.queue_poll_seconds,
-        args.raw_pubsub_log_file or "disabled",
-    )
-
     callback = work_tracker.wrap(
         lambda message: _handle_message(message, dispatcher, raw_logger=raw_pubsub_logger),
         on_rejected=_nack_message_during_shutdown,
     )
-    try:
-        streaming_pull_future = subscriber.subscribe(
+
+    subscriber_client = None
+    streaming_pull_future = None
+    retired_pull_future = None
+    retired_pull_reason: BaseException | None = None
+    subscription_path: str | None = None
+    pubsub_state = "starting"
+    authorization_error_logged = False
+    retry_attempt = 0
+    connected_at = 0.0
+    readiness_status: str | None = None
+
+    def active_pulls():
+        return [
+            future
+            for future in (streaming_pull_future, retired_pull_future)
+            if future is not None
+        ]
+
+    def request_stop(signum: int, _frame) -> None:  # noqa: ANN001 - signal frames are runtime-provided
+        if stop_event.is_set():
+            return
+        LOGGER.info("Stopping subscriber after signal %s", signum)
+        stop_event.set()
+        for future in active_pulls():
+            future.cancel()
+
+    def change_pubsub_state(new_state: str, detail: str | None = None) -> None:
+        nonlocal pubsub_state
+        if pubsub_state == new_state:
+            return
+        previous_state = pubsub_state
+        pubsub_state = new_state
+        LOGGER.warning(
+            "Pub/Sub state %s -> %s%s",
+            previous_state,
+            new_state,
+            f" ({detail})" if detail else "",
+        )
+
+    def get_subscriber_client():
+        nonlocal subscriber_client, subscription_path
+        if subscriber_client is not None:
+            return subscriber_client
+        credentials = None
+        if args.credentials_path:
+            from google.oauth2 import service_account
+
+            try:
+                credentials = service_account.Credentials.from_service_account_file(
+                    args.credentials_path
+                )
+            except Exception as exc:  # noqa: BLE001 - permanent configuration failure
+                raise PubSubConfigurationError(
+                    f"unable to load Pub/Sub credentials ({type(exc).__name__})"
+                ) from exc
+        try:
+            subscriber_client = (
+                pubsub_v1.SubscriberClient(credentials=credentials)
+                if credentials is not None
+                else pubsub_v1.SubscriberClient()
+            )
+        except Exception as exc:  # noqa: BLE001 - permanent configuration failure
+            raise PubSubConfigurationError(
+                f"unable to create the Pub/Sub client ({type(exc).__name__})"
+            ) from exc
+        subscription_path = subscriber_client.subscription_path(
+            args.project_id, args.subscription_id
+        )
+        return subscriber_client
+
+    def close_subscriber_client() -> None:
+        nonlocal subscriber_client, subscription_path
+        if subscriber_client is None:
+            return
+        try:
+            subscriber_client.close()
+        except Exception as exc:  # noqa: BLE001 - shutdown must not raise
+            LOGGER.warning("Pub/Sub client close failed: %s", type(exc).__name__)
+        finally:
+            subscriber_client = None
+            subscription_path = None
+
+    def enter_degraded(exc: BaseException | None) -> None:
+        nonlocal authorization_error_logged
+        if exc is not None and not authorization_error_logged:
+            LOGGER.error(
+                "%s",
+                _pubsub_authorization_error_message(
+                    args.project_id,
+                    args.subscription_id,
+                    args.credentials_path,
+                    exc,
+                ),
+            )
+            authorization_error_logged = True
+        change_pubsub_state(
+            "degraded",
+            type(exc).__name__ if exc is not None else "readiness not ready",
+        )
+
+    def enter_backoff(exc: BaseException) -> float:
+        nonlocal retry_attempt
+        delay = _pubsub_backoff_seconds(
+            retry_attempt,
+            initial_seconds=retry_initial_seconds,
+            maximum_seconds=retry_maximum_seconds,
+            multiplier=retry_multiplier,
+            jitter_seconds=retry_jitter_seconds,
+        )
+        retry_attempt += 1
+        change_pubsub_state("backoff", f"{type(exc).__name__}; retry in {delay:.2f}s")
+        return delay
+
+    def finish_retired_pull() -> bool:
+        """Return True once the previous pull has fully terminated."""
+
+        nonlocal retired_pull_future, retired_pull_reason, authorization_error_logged, connected_at
+        assert retired_pull_future is not None
+        if not _future_finished(retired_pull_future):
+            return False
+        retired_pull_future = None
+        reason = retired_pull_reason
+        retired_pull_reason = None
+        # No replacement pull is attached before the previous one has stopped,
+        # so the client is only released once no callback can still be admitted.
+        close_subscriber_client()
+        connected_at = 0.0
+        if reason is None:
+            return True
+        if _pubsub_error_kind(reason) == "authorization":
+            enter_degraded(reason)
+            return True
+        delay = enter_backoff(reason)
+        stop_event.wait(delay)
+        return True
+
+    def subscribe_once() -> bool:
+        nonlocal streaming_pull_future, connected_at
+        if stop_event.is_set():
+            return False
+        client = get_subscriber_client()
+        assert subscription_path is not None
+        LOGGER.info("Attaching Pub/Sub streaming pull to %s", subscription_path)
+        streaming_pull_future = client.subscribe(
             subscription_path,
             callback=callback,
             flow_control=pubsub_v1.types.FlowControl(
@@ -961,15 +1219,44 @@ def main(argv: list[str] | None = None) -> None:
             ),
             await_callbacks_on_shutdown=True,
         )
-    except BaseException:
-        subscriber.close()
-        raise
-    stop_event = threading.Event()
+        connected_at = time.monotonic()
+        change_pubsub_state("connected", "streaming pull attached")
+        LOGGER.info(
+            "Listening on %s (dry_run=%s, mode=%s, queue_path=%s, queue_poll_seconds=%s, raw_pubsub_log=%s)",
+            subscription_path,
+            args.dry_run,
+            dispatcher.trading_mode,
+            queue_path,
+            args.queue_poll_seconds,
+            args.raw_pubsub_log_file or "disabled",
+        )
+        return True
 
-    def request_stop(signum: int, _frame) -> None:  # noqa: ANN001 - signal frames are runtime-provided
-        LOGGER.info("Stopping subscriber after signal %s", signum)
-        stop_event.set()
-        streaming_pull_future.cancel()
+    def check_readiness() -> str:
+        nonlocal readiness_status
+        try:
+            result = check_pubsub_readiness(
+                args.project_id,
+                args.subscription_id,
+                args.credentials_path,
+                rpc_timeout_seconds=readiness_timeout_seconds,
+            )
+            current_status = str(getattr(result, "status", "failure")).lower()
+            detail = getattr(result, "message", "") or ""
+        except Exception as exc:  # noqa: BLE001 - readiness is diagnostic only
+            current_status = "failure"
+            detail = f"readiness check raised {type(exc).__name__}"
+        if current_status not in {"ready", "denied", "indeterminate", "failure"}:
+            current_status = "failure"
+        if readiness_status != current_status:
+            LOGGER.warning(
+                "Pub/Sub readiness %s -> %s%s",
+                readiness_status or "unknown",
+                current_status,
+                f" ({detail})" if detail else "",
+            )
+            readiness_status = current_status
+        return current_status
 
     previous_sigint = signal.getsignal(signal.SIGINT)
     previous_sigterm = signal.getsignal(signal.SIGTERM)
@@ -977,6 +1264,8 @@ def main(argv: list[str] | None = None) -> None:
     signal.signal(signal.SIGTERM, request_stop)
 
     try:
+        # Workers start before the first Pub/Sub attempt: signal ingestion is a
+        # recoverable dependency, while stop-loss protection must always run.
         queue_worker.start()
         stop_loss_watcher.start()
         telegram_worker.start()
@@ -990,10 +1279,46 @@ def main(argv: list[str] | None = None) -> None:
             )
             LOGGER.info("WebUI thread started: %s", web_ui_thread.name)
         while not stop_event.is_set():
+            if retired_pull_future is not None:
+                if not finish_retired_pull():
+                    # Never attach a second streaming pull while the failed one
+                    # is still delivering callbacks.
+                    LOGGER.warning(
+                        "Previous Pub/Sub streaming pull is still terminating; deferring reconnect"
+                    )
+                    stop_event.wait(1.0)
+                continue
+
+            if streaming_pull_future is None and pubsub_state == "degraded":
+                # Degraded mode owns readiness polling so an IAM or
+                # configuration fix heals ingestion without a restart.
+                if degraded_recheck_seconds == 0:
+                    stop_event.wait()
+                    continue
+                if stop_event.wait(degraded_recheck_seconds):
+                    break
+                if check_readiness() != "ready":
+                    continue
+                change_pubsub_state("starting", "readiness reports ready")
+
+            if streaming_pull_future is None:
+                try:
+                    if not subscribe_once():
+                        break
+                except Exception as exc:  # noqa: BLE001 - classified below
+                    if _pubsub_error_kind(exc) == "authorization":
+                        enter_degraded(exc)
+                    else:
+                        enter_backoff(exc)
+                continue
+
             try:
                 streaming_pull_future.result(timeout=1)
                 break
             except TimeoutError:
+                if retry_attempt and time.monotonic() - connected_at >= 60.0:
+                    # Reset the backoff only after a stable connection.
+                    retry_attempt = 0
                 continue
             except CancelledError:
                 # The stop handler cancelled the pull future (a BaseException
@@ -1002,30 +1327,36 @@ def main(argv: list[str] | None = None) -> None:
                 break
             except KeyboardInterrupt:
                 request_stop(signal.SIGINT, None)
-            except Exception:
+            except Exception as exc:  # noqa: BLE001 - classified below
                 if stop_event.is_set():
                     break
-                raise
+                retired_pull_future = streaming_pull_future
+                retired_pull_reason = exc
+                streaming_pull_future = None
     finally:
         signal.signal(signal.SIGINT, previous_sigint)
         signal.signal(signal.SIGTERM, previous_sigterm)
-        streaming_pull_future.cancel()
+        for future in active_pulls():
+            future.cancel()
         telegram_worker.request_stop()
         queue_worker.request_stop()
         stop_loss_watcher.request_stop()
         work_tracker.close()
         if web_ui_stop_event is not None:
             web_ui_stop_event.set()
-        try:
-            streaming_pull_future.result(timeout=10)
-        except TimeoutError:
-            LOGGER.warning("Timed out waiting for Pub/Sub subscriber shutdown")
-        except KeyboardInterrupt:
-            LOGGER.debug("Pub/Sub subscriber shutdown interrupted after cancellation")
-        except CancelledError:
-            LOGGER.debug("Pub/Sub subscriber shutdown wait observed a cancelled future")
-        except Exception as exc:  # noqa: BLE001 - cancellation commonly raises library-specific futures errors
-            LOGGER.debug("Pub/Sub subscriber shutdown completed with %s", type(exc).__name__)
+        for future in active_pulls():
+            try:
+                future.result(timeout=10)
+            except TimeoutError:
+                LOGGER.warning("Timed out waiting for Pub/Sub subscriber shutdown")
+            except KeyboardInterrupt:
+                LOGGER.debug("Pub/Sub subscriber shutdown interrupted after cancellation")
+            except CancelledError:
+                LOGGER.debug("Pub/Sub subscriber shutdown wait observed a cancelled future")
+            except Exception as exc:  # noqa: BLE001 - cancellation commonly raises library-specific futures errors
+                LOGGER.debug(
+                    "Pub/Sub subscriber shutdown completed with %s", type(exc).__name__
+                )
         drain_seconds = _positive_seconds_from_env("SUBSCRIBER_SHUTDOWN_DRAIN_SECONDS", 180.0)
         if work_tracker.active_count:
             LOGGER.info(
@@ -1042,19 +1373,23 @@ def main(argv: list[str] | None = None) -> None:
         telegram_worker.stop()
         queue_worker.stop()
         stop_loss_watcher.stop()
-        try:
-            # ``await_callbacks_on_shutdown`` keeps Pub/Sub's ack dispatcher alive
-            # until every admitted callback has returned.  The bounded wait above
-            # is diagnostic only; this final wait preserves the broker ack before
-            # the client and its helper threads are closed.
-            streaming_pull_future.result()
-        except KeyboardInterrupt:
-            LOGGER.debug("Pub/Sub subscriber final shutdown wait was interrupted")
-        except CancelledError:
-            LOGGER.debug("Pub/Sub subscriber final wait observed a cancelled future")
-        except Exception as exc:  # noqa: BLE001 - cancellation raises a library-specific exception
-            LOGGER.debug("Pub/Sub subscriber final shutdown completed with %s", type(exc).__name__)
-        subscriber.close()
+        for future in active_pulls():
+            try:
+                # ``await_callbacks_on_shutdown`` keeps Pub/Sub's ack dispatcher alive
+                # until every admitted callback has returned.  The bounded wait above
+                # is diagnostic only; this final wait preserves the broker ack before
+                # the client and its helper threads are closed.
+                future.result()
+            except KeyboardInterrupt:
+                LOGGER.debug("Pub/Sub subscriber final shutdown wait was interrupted")
+            except CancelledError:
+                LOGGER.debug("Pub/Sub subscriber final wait observed a cancelled future")
+            except Exception as exc:  # noqa: BLE001 - cancellation raises a library-specific exception
+                LOGGER.debug(
+                    "Pub/Sub subscriber final shutdown completed with %s",
+                    type(exc).__name__,
+                )
+        close_subscriber_client()
         if web_ui_thread is not None:
             web_ui_thread.join(timeout=10)
             if web_ui_thread.is_alive():
