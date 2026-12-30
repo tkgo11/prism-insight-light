@@ -103,6 +103,10 @@ resolve_project_path() {
 
 generate_path() {
     local paths=()
+    if [[ "$USER_HOME" == *$'\n'* || "$USER_HOME" == *$'\r'* ]]; then
+        log_error "HOME cannot contain a newline" >&2
+        return 1
+    fi
 
     if [ -d "$USER_HOME/.pyenv" ]; then
         paths+=("$USER_HOME/.pyenv/plugins/pyenv-virtualenv/shims")
@@ -131,7 +135,8 @@ generate_path() {
 
 current_timezone() {
     if command -v "$TIMEDATECTL_BIN" >/dev/null 2>&1; then
-        "$TIMEDATECTL_BIN" show -p Timezone --value 2>/dev/null && return 0
+        local detected
+        detected="$("$TIMEDATECTL_BIN" show -p Timezone --value 2>/dev/null)" && [ -n "$detected" ] && { printf '%s\n' "$detected"; return 0; }
     fi
 
     if [ -f /etc/timezone ]; then
@@ -699,6 +704,8 @@ EOF
 }
 
 generate_managed_block() {
+    local cron_path
+    cron_path="$(generate_path)" || return 1
     local script_path_q project_dir_q docker_bin_q image_name_q container_name_q
     local env_file_q log_dir_q runtime_dir_q kis_host_q kis_container_q
     local cred_host_q cred_container_q auto_build_q auto_shutdown_q shutdown_cmd_q
@@ -725,7 +732,7 @@ $BEGIN_MARKER
 # NOTE: This schedule assumes system timezone is Asia/Seoul.
 # NOTE: The env-file is passed through to the container, including optional Telegram fetch settings.
 SHELL=/bin/bash
-PATH=$(generate_path)
+PATH=$cron_path
 
 # KR market session
 0 9 * * 1-5 cd $project_dir_q && PROJECT_DIR=$project_dir_q DOCKER_BIN=$docker_bin_q IMAGE_NAME=$image_name_q CONTAINER_NAME=$container_name_q ENV_FILE=$env_file_q LOG_DIR=$log_dir_q RUNTIME_DIR=$runtime_dir_q KIS_CONFIG_HOST_PATH=$kis_host_q KIS_CONFIG_CONTAINER_PATH=$kis_container_q CREDENTIALS_HOST_PATH=$cred_host_q CREDENTIALS_CONTAINER_PATH=$cred_container_q AUTO_BUILD_IMAGE=$auto_build_q AUTO_SHUTDOWN=$auto_shutdown_q SHUTDOWN_COMMAND=$shutdown_cmd_q bash $script_path_q --cron-start KR
@@ -786,7 +793,6 @@ install_crontab() {
 
     {
         cat "$temp_clean"
-        [ -s "$temp_clean" ] && echo
         generate_managed_block
     } > "$temp_current"
 
@@ -802,9 +808,9 @@ uninstall_crontab() {
     temp_clean="$(mktemp)"
 
     if ! command -v "$CRONTAB_BIN" >/dev/null 2>&1; then
-        log_warn "crontab 실행 파일이 없어 cron 제거를 건너뜁니다: $CRONTAB_BIN"
+        log_error "crontab 실행 파일을 찾을 수 없습니다: $CRONTAB_BIN"
         rm -f "$temp_current" "$temp_clean"
-        return 0
+        return 1
     fi
 
     if ! "$CRONTAB_BIN" -l >/dev/null 2>&1; then

@@ -584,6 +584,15 @@ class SignalSafetyGate:
                 return SafetyDecision.reject(REASON_INVALID_TIMESTAMP, detail)
             logger.warning("%s; treating signal timestamp as absent", detail)
 
+        for name in _TIMESTAMP_FIELDS:
+            timestamp = _parse_temporal_value(signal.raw.get(name))
+            if timestamp is not None and (timestamp - now).total_seconds() > self.config.max_future_skew_seconds:
+                return SafetyDecision.reject(
+                    REASON_FUTURE_TIMESTAMP,
+                    f"Signal {name} {timestamp.isoformat()} is in the future",
+                    signal_timestamp=timestamp,
+                )
+
         if times.valid_until is not None and now > times.valid_until:
             return SafetyDecision.reject(
                 REASON_STALE_SIGNAL,
@@ -640,6 +649,15 @@ class SignalSafetyGate:
             logger.warning("%s; treating signal timestamp as absent", detail)
 
         expired_reason = REASON_EXPIRED_QUEUED if queued else REASON_STALE_SIGNAL
+        for name in _TIMESTAMP_FIELDS:
+            timestamp = _parse_temporal_value(signal.raw.get(name))
+            if timestamp is not None and (timestamp - now).total_seconds() > self.config.max_future_skew_seconds:
+                return SafetyDecision.reject(
+                    REASON_FUTURE_TIMESTAMP,
+                    f"Signal {name} {timestamp.isoformat()} is in the future",
+                    signal_timestamp=timestamp,
+                )
+
         if times.valid_until is not None and now > times.valid_until:
             return SafetyDecision.reject(
                 expired_reason,
