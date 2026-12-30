@@ -116,7 +116,7 @@ def test_queue_quarantines_malformed_execute_at_and_drains_due_items(tmp_path):
     assert executed == ["035720"]
     assert queue.pending_count() == 0
     assert queue.failed_count() == 2
-    failure_messages = [item.failure_message for item in queue._load()]
+    failure_messages = [item.failure_message for item in queue._load() if item.status == "failed"]
     assert all("Malformed execute_at" in message for message in failure_messages)
 
     # A second drain must not resurrect or stall on the quarantined items.
@@ -214,7 +214,7 @@ def test_queue_commits_each_success_before_later_executor_failure(tmp_path):
     assert drained == 1
     assert queue.pending_count() == 0
     assert queue.failed_count() == 1
-    assert queue._load()[0].signal["ticker"] == "000660"
+    assert [item.signal["ticker"] for item in queue._load() if item.status == "failed"] == ["000660"]
 
 
 def test_queue_preserves_enqueue_that_races_with_drain(tmp_path):
@@ -250,7 +250,7 @@ def test_queue_preserves_enqueue_that_races_with_drain(tmp_path):
 
     assert not drain.is_alive()
     assert queue.pending_count() == 1
-    assert queue._load()[0].signal["ticker"] == "000660"
+    assert [item.signal["ticker"] for item in queue._load() if item.status == "pending"] == ["000660"]
 
 @pytest.mark.parametrize(
     "raw",

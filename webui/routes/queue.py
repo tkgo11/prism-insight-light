@@ -19,4 +19,7 @@ def queue_page(request: Request):
 
 @router.get("/api")
 def queue_api(request: Request):
-    return summarize_queue(request.app.state.settings.queue_path)
+    result = summarize_queue(request.app.state.settings.queue_path)
+    if not result["ok"]:
+        raise RuntimeError("Failed to read queue")
+    return result
