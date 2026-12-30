@@ -14,7 +14,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from fastapi import FastAPI
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse
+
+from .errors import error_response, install_error_handlers
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -55,9 +57,9 @@ class BasicAuthenticationMiddleware:
             if scope["type"] == "websocket":
                 await send({"type": "websocket.close", "code": 1008})
                 return
-            await PlainTextResponse(
+            await error_response(
                 "Authentication required",
-                status_code=401,
+                401,
                 headers={"WWW-Authenticate": 'Basic realm="PRISM WebUI", charset="UTF-8"'},
             )(scope, receive, send)
             return
@@ -85,7 +87,7 @@ class RequestBodyLimitMiddleware:
         except ValueError:
             declared_too_large = True
         if declared_too_large:
-            await JSONResponse({"detail": "Request body is too large"}, status_code=413)(
+            await error_response("Request body is too large", 413)(
                 scope, receive, send
             )
             return
@@ -99,9 +101,7 @@ class RequestBodyLimitMiddleware:
                 break
             received += len(message.get("body", b""))
             if received > self.max_bytes:
-                await JSONResponse(
-                    {"detail": "Request body is too large"}, status_code=413
-                )(scope, receive, send)
+                await error_response("Request body is too large", 413)(scope, receive, send)
                 return
             if not message.get("more_body", False):
                 break
@@ -154,7 +154,7 @@ class TrustedAuthorityMiddleware:
             for pattern in self.allowed_hosts
         )
         if not allowed:
-            await PlainTextResponse("Invalid host header", status_code=400)(
+            await error_response("Invalid host header", 400)(
                 scope, receive, send
             )
             return
@@ -284,6 +284,7 @@ def create_app(settings: WebUISettings | None = None, *, work_tracker=None) -> F
         )
 
     app = FastAPI(debug=False, title="PRISM-INSIGHT Light WebUI")
+    install_error_handlers(app)
     if auth_configured:
         app.add_middleware(
             BasicAuthenticationMiddleware,

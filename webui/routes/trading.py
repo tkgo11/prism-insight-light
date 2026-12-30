@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from webui.routes.guards import (
     get_urlencoded_form,
@@ -14,6 +14,7 @@ from webui.services.account_service import get_config_editor_model, list_account
 from webui.services.queue_service import summarize_queue
 from webui.services.trade_service import (
     dispatch_manual_order,
+    InvalidOrder,
     live_trading_enabled,
     trading_guard_status,
 )
@@ -72,32 +73,18 @@ async def manual_order(request: Request):
     templates = request.app.state.templates
     form = await get_urlencoded_form(request)
     try:
-        price = float(form.get("price") or "")
+        try:
+            price = float(form.get("price") or "")
+        except ValueError as exc:
+            raise InvalidOrder("price must be a finite positive number") from exc
         if not math.isfinite(price) or price <= 0:
-            raise ValueError("price must be a finite positive number")
+            raise InvalidOrder("price must be a finite positive number")
         if (
             live_trading_enabled()
             and not request.app.state.settings.force_dry_run
             and not request.app.state.order_nonces.consume(form.get("order_nonce", ""))
         ):
-            return templates.TemplateResponse(
-                request,
-                "trading.html",
-                _page_context(
-                    request,
-                    trade_result={
-                        "ok": False,
-                        "blocked": True,
-                        "signal": None,
-                        "result": None,
-                        "error": (
-                            "This order ticket is expired or was already submitted. "
-                            "Review the result before creating a new order."
-                        ),
-                    },
-                ),
-                status_code=status.HTTP_409_CONFLICT,
-            )
+            raise HTTPException(status_code=409, detail="This order ticket is expired or was already submitted. Review the result before creating a new order.")
         result = await dispatch_manual_order(
             action=form.get("action", ""),
             ticker=form.get("ticker", ""),
@@ -111,16 +98,11 @@ async def manual_order(request: Request):
             queue_path=request.app.state.settings.queue_path,
             work_tracker=request.app.state.work_tracker,
         )
+        if not result["ok"]:
+            raise HTTPException(status_code=403 if result["blocked"] else 502, detail=result["error"] if result["blocked"] else "Order failed or outcome uncertain")
         response_status = status.HTTP_200_OK
-    except (TypeError, ValueError) as exc:
-        result = {
-            "ok": False,
-            "blocked": True,
-            "signal": None,
-            "result": None,
-            "error": f"Invalid order: {exc}",
-        }
-        response_status = status.HTTP_400_BAD_REQUEST
+    except InvalidOrder as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid order: {exc}") from exc
     return templates.TemplateResponse(
         request,
         "trading.html",
@@ -165,9 +147,10 @@ async def update_config(request: Request):
             strategy or None,
         )
         response_status = status.HTTP_200_OK
-    except (OSError, TypeError, ValueError) as exc:
-        result = {"ok": False, "path_label": None, "error": f"Invalid configuration: {exc}"}
-        response_status = status.HTTP_400_BAD_REQUEST
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Configuration update is not permitted") from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid configuration: {exc}") from exc
     return templates.TemplateResponse(
         request,
         "trading.html",

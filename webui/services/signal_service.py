@@ -48,5 +48,5 @@ def parse_signal_text(text: str) -> dict[str, Any]:
         if payload is None:
             return json_result
         return parse_signal_input(payload)
-    except Exception as exc:  # noqa: BLE001 - safe UI error surface
-        return {"ok": False, "signal": None, "error": str(exc)}
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return json_result
