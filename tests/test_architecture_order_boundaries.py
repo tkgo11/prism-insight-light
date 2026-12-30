@@ -60,6 +60,7 @@ def _order_boundaries() -> dict[str, set[tuple[str, ...]]]:
     allow("dispatch.py", "TradeDispatcher._dispatch_serialized", "_execute_legacy_trade",
           "_resolve_event_strategy", "_resolve_strategy", "execute")
     allow("dispatch.py", "TradeDispatcher._execute_legacy_trade", "async_buy_stock", "async_sell_stock")
+    allow("dispatch.py", "TradeDispatcher._queue_strategy_name", "_resolve_strategy")
 
     allow("strategies/common.py", "execute_order", "async_buy_stock", "async_sell_stock")
     allow("strategies/balance_split.py", "BalanceSplitStrategy.execute", "_execute_kr", "_execute_us")

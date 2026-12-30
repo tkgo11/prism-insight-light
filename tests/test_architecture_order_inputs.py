@@ -10,6 +10,7 @@ import pytest
 from trading import domestic, us
 from trading.buy_sizing import build_buy_sizing, resolve_buy_amount
 from trading.schema import SignalValidationError, parse_signal_bytes, parse_signal_payload
+from trading.signal_sizing import adjusted_sell_fraction, partial_sell_quantity
 from trading.strategies import common
 from trading.strategies.stop_loss_sell import StopLossSellStrategy, StopLossSellStrategyConfig
 
@@ -73,6 +74,7 @@ def test_order_sizing_integers_reject_fraction_boolean_and_precision_loss(invali
 @pytest.mark.parametrize("market", ["KR", "US"])
 @pytest.mark.parametrize("held,fraction,expected", [
     (1, 0.5, 0), (7, 0.6, 4), (2**53 + 3, 1.0, 2**53 + 3),
+    (3, None, 1), (6, None, 2),
 ])
 async def test_stop_loss_partial_exit_is_exact_and_never_exceeds_holdings(
     monkeypatch, market, held, fraction, expected,
@@ -111,10 +113,12 @@ async def test_stop_loss_partial_exit_is_exact_and_never_exceeds_holdings(
 
         monkeypatch.setattr(common, "AsyncTradingContext", FakeContext)
     strategy = StopLossSellStrategy(config=StopLossSellStrategyConfig())
-    signal = parse_signal_payload({
+    payload = {
         "type": "SELL", "market": market, "ticker": ticker, "price": 100,
-        "stop_loss": 90, "sell_fraction": fraction, "sell_reason": "stop_loss",
-    })
+        "stop_loss": 90, "sell_reason": "stop_loss",
+    }
+    payload.update({"sell_denominator": 3} if fraction is None else {"sell_fraction": fraction})
+    signal = parse_signal_payload(payload)
     result = await strategy.execute(signal, trading_mode="demo")
     if expected:
         assert result.status == "executed"
@@ -184,3 +188,18 @@ def test_partial_balance_page_cannot_be_used_as_complete_holdings(market):
 ])
 def test_us_balance_order_quantities_are_parsed_without_float_rounding(serialized, expected):
     assert us._safe_int(serialized, exact=True) == expected
+
+
+@pytest.mark.parametrize("held,expected", [(3, 1), (6, 2)])
+def test_denominator_preserves_exact_ratio_in_sizing(held, expected):
+    signal = parse_signal_payload({"type": "SELL", "market": "US", "ticker": "AAPL",
+                                   "price": 100, "sell_denominator": 3})
+    assert partial_sell_quantity(held, adjusted_sell_fraction(signal)) == expected
+    assert partial_sell_quantity(held, adjusted_sell_fraction(signal, 1.0)) == expected
+    assert partial_sell_quantity(held, 0.3333333333333333) == expected - 1
+
+
+def test_explicit_fraction_and_strategy_use_decimal_product():
+    signal = parse_signal_payload({"type": "SELL", "market": "US", "ticker": "AAPL",
+                                   "price": 100, "sell_fraction": 0.58})
+    assert partial_sell_quantity(500, adjusted_sell_fraction(signal, 0.7)) == 203
