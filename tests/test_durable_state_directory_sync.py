@@ -47,7 +47,11 @@ def test_atomic_state_writer_fsyncs_parent_directory_after_replace(tmp_path, mon
         common.save_json(path, [{"kind": "cooldown", "created_at": "2026-11-02T00:00:00+00:00"}])
 
     assert path.exists()
-    assert operations == ["file fsync", "replace", "directory fsync"]
+    if writer == "stop_loss":
+        # The initialization marker must be durable before publishing the ledger.
+        assert operations == ["file fsync", "directory fsync", "file fsync", "replace", "directory fsync"]
+    else:
+        assert operations == ["file fsync", "replace", "directory fsync"]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX-only directory sync failure semantics")

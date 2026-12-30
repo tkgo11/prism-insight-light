@@ -76,7 +76,8 @@ def signal(side, **extra):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("name", BUY_STRATEGIES)
-async def test_strategy_partially_buys_once_from_own_budget(name, tmp_path):
+@pytest.mark.parametrize("fraction", [0.01, 0.25, 0.637, 1.0])
+async def test_strategy_partially_buys_once_from_own_budget(name, tmp_path, fraction):
     dispatcher = TradeDispatcher(
         trading_mode="demo", strategy_config={
             "name": name, "runtime_path": str(tmp_path / f"{name}.json"),
@@ -91,13 +92,17 @@ async def test_strategy_partially_buys_once_from_own_budget(name, tmp_path):
     if hasattr(strategy, "metadata_path"):
         strategy.metadata_path = tmp_path / f"{name}.metadata.json"
     result = await strategy.execute(
-        signal("BUY", position_fraction=0.25), trading_mode="demo"
+        signal("BUY", position_fraction=fraction), trading_mode="demo"
     )
     assert result.status == "executed", (name, result)
     assert len(FakeUSTrader.calls) == 1, name
     assert FakeUSTrader.calls[0][0] == "BUY"
-    expected = 250 if name in {"balance_split", "score_max_capital"} else 50
-    assert FakeUSTrader.calls[0][1]["buy_amount"] == pytest.approx(expected), name
+    expected = (1000 if name in {"balance_split", "score_max_capital"} else 200) * fraction
+    amount = FakeUSTrader.calls[0][1]["buy_amount"]
+    if fraction == 1.0 and amount is None:
+        amount = FakeUSTrader.buy_amount
+    assert amount == pytest.approx(expected), name
+    assert 0 <= amount <= 1000
 
 
 @pytest.mark.asyncio
