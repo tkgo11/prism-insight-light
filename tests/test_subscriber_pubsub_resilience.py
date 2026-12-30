@@ -38,6 +38,7 @@ class FakeFuture:
         self.name = name
         self.script = list(script)
         self.calls = []
+        self._StreamingPullFuture__manager = types.SimpleNamespace(_closed=False)
 
     def result(self, timeout=None):
         self.calls.append(timeout)
@@ -52,7 +53,7 @@ class FakeFuture:
         return step(self)
 
     def cancel(self):
-        pass
+        self._StreamingPullFuture__manager._closed = True
 
 
 class Harness:
@@ -284,7 +285,7 @@ def test_transient_error_reconnects_once(monkeypatch):
     assert len(harness.subscribe_paths) == 2
     # The failed pull is drained before the replacement pull is attached.
     assert first.calls[0] == 1
-    assert 0 in first.calls
+    assert first._StreamingPullFuture__manager._closed
     assert harness.events.count("subscribe") == 2
     assert harness.events.index("subscribe") < harness.events.index("queue-stop")
     assert harness.readiness_calls == []  # transient failures never probe readiness
@@ -350,25 +351,70 @@ def test_unmapped_failure_is_treated_as_transient(monkeypatch):
     assert len(harness.subscribe_paths) == 2
 
 
-def test_failed_pull_that_never_finishes_blocks_a_second_subscription(monkeypatch, capfd):
+def test_exceptional_future_waits_for_manager_shutdown_before_reconnecting(monkeypatch):
+    first = FakeFuture("callback failure", [UnmappedFailure("ack failed")])
+    manager = first._StreamingPullFuture__manager
+
+    def failed_result(timeout=None):
+        raise UnmappedFailure("ack failed")
+
+    first.result = failed_result
+    events = []
+
+    def cancel():
+        events.append("cancel")
+
+    first.cancel = cancel
+
     def stop_then_timeout(future):
         harness.request_stop()
         raise TimeoutError
 
-    # The first failure is followed by probes that never report completion, so
-    # no replacement pull may be attached while the old one is still alive.
-    first = FakeFuture(
-        "stuck",
-        [PermissionDenied("403"), TimeoutError, stop_then_timeout],
-    )
-    harness = Harness(monkeypatch, futures=[first], readiness=_readiness("denied"))
+    second = FakeFuture("recovered", [stop_then_timeout])
+    harness = Harness(monkeypatch, futures=[first, second], readiness=_readiness("ready"))
+    original_wait = subscriber.threading.Event.wait
 
+    def wait(event, timeout=None):
+        if timeout == 1.0 and not manager._closed:
+            assert events == ["cancel"]
+            assert len(harness.subscribe_paths) == 1
+            assert harness.closed == 0
+            manager._closed = True
+        return original_wait(event, 0)
+
+    monkeypatch.setattr(subscriber.threading.Event, "wait", wait)
     harness.run()
-    captured = capfd.readouterr()
+    assert len(harness.subscribe_paths) == 2
+    assert events == ["cancel"]
+    assert harness.events.index("client-close") < len(harness.events) - 1
 
-    assert len(harness.subscribe_paths) == 1
-    assert "deferring reconnect" in (captured.err + captured.out)
-    assert "queue-stop" in harness.events
+
+def test_synchronous_subscribe_failure_waits_and_stop_interrupts(monkeypatch):
+    harness = Harness(monkeypatch, futures=[], readiness=_readiness("ready"),
+                      env={"PUBSUB_RETRY_INITIAL_SECONDS": "5", "PUBSUB_RETRY_MAX_SECONDS": "5",
+                           "PUBSUB_RETRY_JITTER_SECONDS": "0"})
+    client = sys.modules["google.cloud.pubsub_v1"].SubscriberClient
+    monkeypatch.setattr(subscriber.random, "uniform", lambda low, high: 0)
+    attempts = []
+
+    def fail(*args, **kwargs):
+        attempts.append(1)
+        raise ServiceUnavailable("setup failed")
+
+    monkeypatch.setattr(client, "subscribe", fail)
+    original_wait = subscriber.threading.Event.wait
+    delays = []
+
+    def wait(event, timeout=None):
+        if timeout == 5:
+            delays.append(timeout)
+            harness.request_stop()
+        return original_wait(event, 0)
+
+    monkeypatch.setattr(subscriber.threading.Event, "wait", wait)
+    harness.run()
+    assert attempts == [1]
+    assert delays == [5]
 
 
 def test_credentials_failure_is_degraded_not_retried(monkeypatch, capfd):

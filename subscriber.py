@@ -178,20 +178,16 @@ def _pubsub_authorization_error_message(
     )
 
 
-def _future_finished(future) -> bool:
-    """Report whether a streaming-pull future has finished, without blocking."""
+def _pull_manager_finished(future) -> bool:
+    """Check actual Pub/Sub manager teardown, even if the future failed early.
 
-    try:
-        future.result(timeout=0)
-    except TimeoutError:
-        return False
-    except KeyboardInterrupt:
-        raise
-    except CancelledError:
-        return True
-    except Exception:
-        return True
-    return True
+    StreamingPullFuture can be completed by a callback exception before its
+    manager closes. The client exposes no public shutdown-completion signal
+    for that case; its manager's _closed flag is set after helper threads and
+    callbacks have stopped (unlike is_active, which only describes the stream).
+    """
+    manager = getattr(future, "_StreamingPullFuture__manager", None)
+    return manager is not None and getattr(manager, "_closed", False)
 
 
 RAW_PUBSUB_LOGGER = logging.getLogger("subscriber.raw_pubsub")
@@ -1186,7 +1182,7 @@ def main(argv: list[str] | None = None) -> None:
 
         nonlocal retired_pull_future, retired_pull_reason, authorization_error_logged, connected_at
         assert retired_pull_future is not None
-        if not _future_finished(retired_pull_future):
+        if not _pull_manager_finished(retired_pull_future):
             return False
         retired_pull_future = None
         reason = retired_pull_reason
@@ -1309,7 +1305,7 @@ def main(argv: list[str] | None = None) -> None:
                     if _pubsub_error_kind(exc) == "authorization":
                         enter_degraded(exc)
                     else:
-                        enter_backoff(exc)
+                        stop_event.wait(enter_backoff(exc))
                 continue
 
             try:
@@ -1331,6 +1327,7 @@ def main(argv: list[str] | None = None) -> None:
                 if stop_event.is_set():
                     break
                 retired_pull_future = streaming_pull_future
+                retired_pull_future.cancel()
                 retired_pull_reason = exc
                 streaming_pull_future = None
     finally:
@@ -1389,6 +1386,11 @@ def main(argv: list[str] | None = None) -> None:
                     "Pub/Sub subscriber final shutdown completed with %s",
                     type(exc).__name__,
                 )
+        for future in active_pulls():
+            while not _pull_manager_finished(future):
+                # A failed future may already be done while callbacks are still
+                # draining. Keep its client alive until the manager is closed.
+                time.sleep(0.1)
         close_subscriber_client()
         if web_ui_thread is not None:
             web_ui_thread.join(timeout=10)
