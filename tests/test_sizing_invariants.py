@@ -1,6 +1,7 @@
 """Deterministic sizing invariants; all broker boundaries are mocked."""
 import math
 import random
+from decimal import Decimal
 
 import pytest
 
@@ -69,9 +70,25 @@ def test_us_quantity_uses_submitted_cent_price(method):
 def test_share_count_does_not_round_up_at_float_boundary():
     amount, price = 665399061.2946488, 9354.557946530329
     quantity = affordable_whole_shares(amount, price)
-    assert quantity * price <= amount
+    assert quantity * Decimal(str(price)) <= Decimal(str(amount))
     assert quantity == 71130
 
 
 def test_share_count_overflow_fails_closed():
     assert affordable_whole_shares(1e308, 1e-308) == 0
+
+
+@pytest.mark.parametrize("amount,price,expected", [
+    (500.2, 100.04, 5),
+    (0.3, 0.1, 3),
+    (10000, 2000, 5),
+    (500.19, 100.04, 4),
+    (0, 100.04, 0),
+    (-1, 100.04, 0),
+    (100, 0, 0),
+    (100, -1, 0),
+    (float("nan"), 1, 0),
+    (100, float("inf"), 0),
+])
+def test_share_count_decimal_boundaries(amount, price, expected):
+    assert affordable_whole_shares(amount, price) == expected

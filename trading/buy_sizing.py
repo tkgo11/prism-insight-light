@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -90,13 +91,12 @@ def resolve_buy_amount(
 
 
 def affordable_whole_shares(amount: float, price: float) -> int:
-    """Floor share count, including floating point division boundary cases."""
+    """Floor the share count using the decimal values supplied for currency."""
     if not (math.isfinite(amount) and math.isfinite(price)) or amount <= 0 or price <= 0:
         return 0
     ratio = amount / price
     if not math.isfinite(ratio):
         return 0
-    quantity = math.floor(ratio)
-    if quantity * price > amount:
-        quantity -= 1
-    return quantity
+    amount_num, amount_den = Decimal(str(amount)).as_integer_ratio()
+    price_num, price_den = Decimal(str(price)).as_integer_ratio()
+    return (amount_num * price_den) // (amount_den * price_num)
