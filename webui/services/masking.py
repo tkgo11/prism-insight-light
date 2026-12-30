@@ -27,16 +27,13 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _JSON_SECRET_RE = re.compile(
     r'(?i)("(?:private_key|private_key_id|client_secret|token|access_token|refresh_token|app_key|app_secret|my_app|my_sec|password|credential)"\s*:\s*")([^"]+)(")'
 )
-_ENV_SECRET_RE = re.compile(
-    r"(?im)^([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE|CREDENTIAL|KEY)[A-Z0-9_]*\s*=\s*)(.+)$"
-)
-_YAML_SECRET_RE = re.compile(
-    r"(?im)^(\s*(?:[A-Za-z0-9_-]*(?:secret|token|password|credential|private|key)[A-Za-z0-9_-]*|my_app|my_sec|account|cano)\s*:\s*)(.+)$"
-)
+_ENV_SECRET_RE = re.compile(r"(?im)^([A-Z0-9_]+)([ \t]*=[ \t]*)([^\n]+)$")
+_YAML_SECRET_RE = re.compile(r"(?m)^([ \t]*)([A-Za-z0-9_-]+)([ \t]*:[ \t]*)([^\n]+)$")
+_BLOCK_SECRET_RE = re.compile(r"^([ \t]*)([\w-]+)([ \t]*:[ \t]*[|>][ \t]*\n)$")
 _LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")
 _ACCOUNT_RE = re.compile(r"\b\d{8}(?:[- ]?\d{2})?\b")
 _HOME_PATH_RE = re.compile(r"(?<![\w])(?:/home/[^/\s]+|/Users/[^/\s]+|/root)(?:/[^\s\"\']*)?")
-_INLINE_SECRET_RE = re.compile(r"(?i)\b([\w-]*(?:secret|token|password|credential|private|key)[\w-]*|my_app|my_sec)\s*([=:])\s*([^\s,;]+)")
+_INLINE_SECRET_RE = re.compile(r"(?<![\w-])([\w-]+)([ \t]*[=:][ \t]*)([^\s,;]+)")
 
 
 def is_sensitive_key(key: str) -> bool:
@@ -100,15 +97,27 @@ def allowlisted_env_status(env: Mapping[str, str] | None = None) -> list[dict[st
 def mask_text(text: object, extra_values: Mapping[str, str] | None = None) -> str:
     """Best-effort masking for logs/errors; config DTOs must still be allowlisted."""
     masked = "" if text is None else str(text)
-    masked = re.sub(r"(?im)^(\s*[\w-]*(?:secret|token|password|credential|private|key)[\w-]*\s*:\s*[|>]\s*\n)(?:[ \t]+[^\n]*\n?)+", r"\1[MASKED]\n", masked)
+    lines = masked.splitlines(keepends=True)
+    output = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _BLOCK_SECRET_RE.match(line)
+        output.append(line)
+        index += 1
+        if match and is_sensitive_key(match.group(2)) and index < len(lines) and lines[index].startswith((" ", "\t")):
+            output.append("[MASKED]\n")
+            while index < len(lines) and lines[index].startswith((" ", "\t")):
+                index += 1
+    masked = "".join(output)
     masked = _HOME_PATH_RE.sub("[MASKED_PATH]", masked)
     masked = _PRIVATE_KEY_RE.sub("[MASKED_PRIVATE_KEY]", masked)
     masked = _BEARER_RE.sub("Bearer [MASKED_TOKEN]", masked)
     masked = _JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]{m.group(3)}", masked)
-    masked = _YAML_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]", masked)
-    masked = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]", masked)
+    masked = _YAML_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[MASKED]" if is_sensitive_key(m.group(2)) else m.group(0), masked)
+    masked = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[MASKED]" if is_sensitive_key(m.group(1)) else m.group(0), masked)
 
-    masked = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[MASKED]", masked)
+    masked = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[MASKED]" if is_sensitive_key(m.group(1)) else m.group(0), masked)
 
     if extra_values:
         for key, value in extra_values.items():

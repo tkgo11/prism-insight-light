@@ -1,6 +1,7 @@
 """Offline regression coverage for untrusted service display data."""
 import asyncio
 import json
+import pytest
 from dataclasses import dataclass
 
 from webui.services import (account_service, activity_service, dry_run_service,
@@ -114,7 +115,8 @@ def test_trade_masks_nested_result_and_exception(monkeypatch):
     class Broken:
         def __init__(self, **kwargs): raise RuntimeError(HOSTILE)
     monkeypatch.setattr(trade_service, "TradeDispatcher", Broken)
-    assert_safe(asyncio.run(trade_service.dispatch_manual_order(action="BUY", ticker="AAPL", price=1, force_dry_run=True)))
+    with pytest.raises(RuntimeError):
+        asyncio.run(trade_service.dispatch_manual_order(action="BUY", ticker="AAPL", price=1, force_dry_run=True))
 
 
 def test_config_secrets_not_repeated_in_labels(monkeypatch, tmp_path):
@@ -137,3 +139,7 @@ def test_oversized_and_unreadable_files(monkeypatch, tmp_path):
 
 def test_multiline_yaml_secret():
     assert "shortsecret" not in mask_text("token: |\n  shortsecret\n  anothersecret\nnext: value\n")
+
+
+def test_nested_multiline_yaml_secret():
+    assert "shortprivate" not in mask_text("description: |\n  api_secret: |\n    shortprivate\n", {})

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import hashlib
+import hmac
+import secrets as secret_tokens
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -14,6 +18,8 @@ from trading.file_lock import FileLock
 from trading.schema import infer_market
 from trading.strategy_names import WEBUI_EDITABLE_STRATEGY_NAMES
 from webui.services.masking import mask_secret_value, mask_dto, safe_path_label, is_sensitive_key
+
+_SELECTOR_KEY = secret_tokens.token_bytes(32)
 
 CONFIG_PATH = writable_kis_config_path()
 _CONFIG_LOCK_PATH = runtime_file_path(Path("runtime") / "kis_config_webui.lock")
@@ -123,6 +129,25 @@ def _config_secrets(data: Any) -> dict[str, str]:
     collect(data)
     return values
 
+def _account_selector(index: int, name: str) -> str:
+    return hmac.new(_SELECTOR_KEY, f"{index}:{name}".encode(), hashlib.sha256).hexdigest()
+
+
+def resolve_account_selector(selector: str) -> str:
+    if not selector:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{64}", selector):
+        raise ValueError("Account selection is invalid or has changed; reload the page")
+    data = load_config()
+    accounts = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    for index, account in enumerate(accounts):
+        if isinstance(account, dict):
+            name = str(account.get("name") or account.get("id") or f"account-{index + 1}")
+            if hmac.compare_digest(_account_selector(index, name), selector):
+                return name
+    raise ValueError("Account selection is invalid or has changed; reload the page")
+
+
 def list_accounts() -> dict[str, Any]:
     data, config_error = _load_config_for_view()
     secrets = _config_secrets(data)
@@ -138,7 +163,8 @@ def list_accounts() -> dict[str, Any]:
         safe_accounts.append(
             {
                 "index": index,
-                "name": str(account.get("name") or f"account-{index + 1}"),
+                "selector": _account_selector(index, str(account.get("name") or account.get("id") or f"account-{index + 1}")),
+                "name": str(account.get("name") or account.get("id") or f"account-{index + 1}"),
                 "mode": mode,
                 "market": market,
                 "market_label": "KR + US" if market in {"all", "both"} else market.upper(),
@@ -166,7 +192,7 @@ def list_accounts() -> dict[str, Any]:
             if isinstance(data.get("multi_account_trading"), dict)
             else data.get("multi_account_trading", False)
         ),
-        "accounts": mask_dto(safe_accounts, secrets),
+        "accounts": [mask_dto({k: v for k, v in account.items() if k != "selector"}, secrets) | {"selector": account["selector"]} for account in safe_accounts],
         "count": len(safe_accounts),
         "error": config_error,
     }
@@ -182,7 +208,11 @@ def get_config_editor_model() -> dict[str, Any]:
             value = configured.get("enabled", False) if isinstance(configured, dict) else configured
         else:
             value = data.get(name)
-        safe_fields.append({"name": name, "value": "" if value is None else str(value), "type": expected_type.__name__})
+        try:
+            validated = _coerce_value(name, str(value)) if value is not None else None
+        except (TypeError, ValueError, OverflowError):
+            validated = None
+        safe_fields.append({"name": name, "value": "" if validated is None else str(validated), "type": expected_type.__name__})
     strategy = data.get("signal_strategy") if isinstance(data.get("signal_strategy"), dict) else {}
     current_strategy_name = str(strategy.get("name") or "")
     strategy_names = list(WEBUI_EDITABLE_STRATEGY_NAMES)
@@ -194,7 +224,7 @@ def get_config_editor_model() -> dict[str, Any]:
         "path_label": safe_path_label(str(active_config_path()), secrets),
         "using_example": active_config_path() == EXAMPLE_CONFIG_PATH,
         "writable": config_writable(),
-        "fields": mask_dto(safe_fields, secrets),
+        "fields": safe_fields,
         "strategy": mask_dto({
             "name": current_strategy_name,
             "split_count": str(strategy.get("split_count") or "1"),

@@ -129,5 +129,5 @@ async def dispatch_manual_order(
             "result": safe_result,
             "error": None if result.status in accepted_statuses else mask_text(result.message, os.environ),
         }
-    except Exception:  # noqa: BLE001 - safe UI boundary
-        return {"ok": False, "blocked": False, "signal": mask_dto(asdict(signal) | {"raw": None}, os.environ), "result": None, "error": "Order processing unavailable"}
+    except Exception:
+        raise

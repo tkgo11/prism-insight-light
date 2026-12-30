@@ -10,7 +10,7 @@ from webui.routes.guards import (
     require_csrf_token,
     require_local_mutation,
 )
-from webui.services.account_service import get_config_editor_model, list_accounts, update_config_fields
+from webui.services.account_service import get_config_editor_model, list_accounts, resolve_account_selector, update_config_fields
 from webui.services.queue_service import summarize_queue
 from webui.services.trade_service import (
     dispatch_manual_order,
@@ -85,6 +85,10 @@ async def manual_order(request: Request):
             and not request.app.state.order_nonces.consume(form.get("order_nonce", ""))
         ):
             raise HTTPException(status_code=409, detail="This order ticket is expired or was already submitted. Review the result before creating a new order.")
+        try:
+            account_name = resolve_account_selector(form.get("account_name", ""))
+        except ValueError as exc:
+            raise InvalidOrder("Account selection is invalid or has changed; reload the page") from exc
         result = await dispatch_manual_order(
             action=form.get("action", ""),
             ticker=form.get("ticker", ""),
@@ -93,7 +97,7 @@ async def manual_order(request: Request):
             market=form.get("market", "auto"),
             trading_mode=form.get("trading_mode") or None,
             arm_phrase=form.get("arm_phrase", ""),
-            account_name=form.get("account_name", ""),
+            account_name=account_name,
             force_dry_run=request.app.state.settings.force_dry_run,
             queue_path=request.app.state.settings.queue_path,
             work_tracker=request.app.state.work_tracker,
