@@ -1,3 +1,5 @@
+from decimal import Decimal
+
 import pytest
 
 from trading.buy_sizing import (
@@ -106,3 +108,50 @@ def test_account_config_rejects_boolean_amount_even_when_falsy(field, value):
     }
     with pytest.raises(ValueError, match="boolean"):
         _build_normalized_account(0, account)
+
+
+@pytest.mark.parametrize("currency,total,cash,price", [
+    ("KRW", 100_000, 100_000, 29_000),
+    ("USD", Decimal("1000.00"), Decimal("1000.00"), Decimal("290.00")),
+])
+def test_asset_percent_exact_share_boundary(currency, total, cash, price):
+    from trading.buy_sizing import affordable_whole_shares
+    from trading.signal_sizing import whole_shares_for_budget
+
+    amount = resolve_buy_amount(build_buy_sizing(asset_percent=29),
+                                account_summary={"total_eval_amount": total, "available_amount": cash},
+                                fallback_amount=0, currency=currency)
+    assert amount == float(price)
+    assert whole_shares_for_budget(amount, price) == 1
+    assert affordable_whole_shares(amount, float(price)) == 1
+
+
+def test_asset_percent_decimal_cap_below_boundary():
+    from trading.buy_sizing import affordable_whole_shares
+
+    amount = resolve_buy_amount(build_buy_sizing(asset_percent=29),
+                                account_summary={"total_eval_amount": 100_000, "available_amount": 28_999},
+                                fallback_amount=0, currency="KRW")
+    assert amount == 28_999
+    assert affordable_whole_shares(amount, 29_000) == 0
+
+
+def test_high_precision_cash_cap_does_not_round_up_to_share_boundary():
+    from trading.buy_sizing import affordable_whole_shares
+
+    amount = resolve_buy_amount(build_buy_sizing(asset_percent=29),
+                                account_summary={"total_eval_amount": 100_000,
+                                                 "available_amount": Decimal("28999.999999999999")},
+                                fallback_amount=0, currency="KRW")
+    assert Decimal(str(amount)) <= Decimal("28999.999999999999")
+    assert affordable_whole_shares(amount, 29_000) == 0
+
+
+@pytest.mark.parametrize("percent", [0, -1, 101, float("nan"), float("inf")])
+def test_direct_invalid_percent_config_fails_closed(percent):
+    from trading.buy_sizing import BuySizingConfig, SignalSizingError
+
+    with pytest.raises(SignalSizingError):
+        resolve_buy_amount(BuySizingConfig(asset_percent=percent),
+                           account_summary={"total_eval_amount": 100_000, "available_amount": 100_000},
+                           fallback_amount=0, currency="KRW")

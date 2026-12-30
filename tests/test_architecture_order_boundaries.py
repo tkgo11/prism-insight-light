@@ -48,6 +48,7 @@ def _order_boundaries() -> dict[str, set[tuple[str, ...]]]:
             allow(module, f"{adapter}.{execution}", route)
             allow(module, f"MultiAccount{adapter}.{entry}", entry)
 
+    allow("stop_loss_quote.py", "StopLossQuoteSource._read", "_request")
     allow("kis_auth.py", "_url_fetch", "_request_once", "KIS POST")
     allow("kis_auth.py", "_request_once", "post")
     allow("kis_auth.py", "_request_token_with_retry", "post")

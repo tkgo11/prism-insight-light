@@ -1,6 +1,8 @@
 """Deterministic sizing invariants; all broker boundaries are mocked."""
 import math
 import random
+from types import SimpleNamespace
+from unittest.mock import Mock
 from decimal import Decimal
 
 import pytest
@@ -65,10 +67,19 @@ def test_us_quantity_uses_submitted_cent_price(method):
     trader._resolve_buy_amount = lambda amount: amount
     trader._resolve_orderable_usd = lambda ticker, amount, price, exchange: (amount, {})
     trader.is_reserved_order_available = lambda: True
-    trader._request = lambda *args, **kwargs: pytest.fail("order exceeds cash")
+    trader.mode = "demo"
+    trader.trenv = SimpleNamespace(my_acct="fixture", my_prod="01")
+    receipt = Mock()
+    receipt.isOK.return_value = True
+    receipt.getBody.return_value = SimpleNamespace(output={"ODNO": "fixture"})
+    trader._request = Mock(return_value=receipt)
     result = getattr(trader, method)("AAPL", limit_price=1.006, buy_amount=1.006)
-    assert not result["success"]
-    assert result["quantity"] == 0
+    assert result["success"]
+    params = trader._request.call_args.args[2]
+    price_key, qty_key = (("OVRS_ORD_UNPR", "ORD_QTY") if method == "buy_limit_price"
+                          else ("FT_ORD_UNPR3", "FT_ORD_QTY"))
+    assert Decimal(params[price_key]) == Decimal("1.00")
+    assert Decimal(params[price_key]) * int(params[qty_key]) <= Decimal("1.006")
 
 
 def test_share_count_does_not_round_up_at_float_boundary():
