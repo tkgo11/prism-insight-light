@@ -309,7 +309,8 @@ def create_app(settings: WebUISettings | None = None, *, work_tracker=None) -> F
     async def add_security_headers(request, call_next):
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; "
+            "default-src 'self'; script-src 'self'; object-src 'none'; "
+            "img-src 'self' data:; style-src 'self'; "
             "form-action 'self'; frame-ancestors 'none'; base-uri 'self'"
         )
         response.headers["Referrer-Policy"] = "no-referrer"
