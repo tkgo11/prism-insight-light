@@ -459,6 +459,17 @@ class StopLossTracker:
             logger.info("[StopLossTracker] Removed %s %s from stop-loss tracking", market.upper(), ticker)
             return True
 
+    def initialize_ledger(self) -> None:
+        """Create an empty ledger once, while preserving missing-state detection."""
+        with FileLock(self.lock_path):
+            data = self._load()
+            if not self.path.exists():
+                self._save(data)
+            elif not self.initialized_path.exists():
+                with self.initialized_path.open("xb") as marker:
+                    os.fsync(marker.fileno())
+                fsync_parent_directory(self.initialized_path)
+
     def get_positions(
         self, market: str | None = None, *, require_ledger: bool = False
     ) -> list[dict[str, Any]]:
@@ -702,6 +713,7 @@ class StopLossWatcher:
                 self._checking = False
 
     def _check_positions(self) -> list[dict[str, Any]]:
+        self.tracker.initialize_ledger()
         positions = self.tracker.get_positions(require_ledger=True)
         active = {(p["market"].strip().upper(), p["ticker"]) for p in positions}
         self._read_failures = {

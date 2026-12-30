@@ -266,3 +266,70 @@ def test_shutdown_does_not_wait_for_inflight_dispatch_lock(build_watcher):
         assert cycle.result(timeout=2)[0]["status"] == "executed"
     assert watcher.tracker.get_position("KR", "005930")["execution"]["broker_order_ids"] == ["KIS-42"]
     dispatch.assert_awaited_once()
+
+
+def test_fresh_ledger_poll_then_new_position_is_monitored(tmp_path, monkeypatch):
+    tracker = StopLossTracker(tmp_path / "fresh.json")
+    dispatch = AsyncMock(return_value=SimpleNamespace(status="executed", message="ok", accounts=[], order_no="KIS-42"))
+    watcher = StopLossWatcher(SimpleNamespace(dispatch=dispatch), StopLossWatcherConfig(enabled=True, request_interval_seconds=0), tracker=tracker)
+    trader = Mock()
+    trader.get_current_price.return_value = {"current_price": 80, "quoted_at": datetime.now(timezone.utc)}
+    trader.get_holding_quantity.return_value = 10
+    watcher._get_trader = Mock(return_value=trader)
+    monkeypatch.setattr("trading.stop_loss_watcher.is_market_open", lambda market: market == "KR")
+    assert watcher.check_stop_loss_once() == []
+    assert not watcher._stop_event.is_set()
+    assert tracker.path.exists() and tracker.initialized_path.exists()
+    tracker.record_position("KR", "005930", 90)
+    assert watcher.check_stop_loss_once()[0]["status"] == "executed"
+    dispatch.assert_awaited_once()
+
+
+def test_corrupt_initialized_ledger_stops_watcher(build_watcher):
+    watcher, dispatch, _ = build_watcher()
+    watcher.tracker.path.write_text("{broken")
+    assert watcher.check_stop_loss_once() == []
+    assert watcher._stop_event.is_set()
+    dispatch.assert_not_called()
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_strategy_receipts_reach_watcher_and_other_positions(tmp_path, monkeypatch, multi):
+    from trading.dispatch import TradeDispatcher
+
+    monkeypatch.setattr(TradeDispatcher, "_load_runtime_config", staticmethod(lambda: {"multi_account_trading": {"enabled": multi}}))
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    monkeypatch.setattr("trading.stop_loss_watcher.is_market_open", lambda market: market == "US")
+    accounts = [{"name": name, "account_key": name, "product": "01", "market": "us", "svr": "vps"} for name in ("one", "two")]
+    monkeypatch.setattr("trading.dispatch.ka.get_configured_accounts", lambda **kwargs: accounts)
+
+    class Broker:
+        def __init__(self, **kwargs):
+            self.account = kwargs.get("account_key", "single")
+
+        async def async_sell_stock(self, **kwargs):
+            return {"success": True, "order_no": "order-" + self.account}
+
+    monkeypatch.setattr("trading.strategies.common.USStockTrading", Broker)
+    dispatcher = TradeDispatcher(trading_mode="demo", strategy_config={"name": "stop_loss_sell"}, queue_path=tmp_path / "queue.json", execution_ledger_path=tmp_path / "execution.json", fresh_quote_enabled=False)
+    actual_dispatch = dispatcher.dispatch
+    seen = []
+    async def capture(*args, **kwargs):
+        result = await actual_dispatch(*args, **kwargs)
+        seen.append(result)
+        return result
+    dispatcher.dispatch = capture
+    tracker = StopLossTracker(tmp_path / "positions.json")
+    tracker.record_position("US", "AAA", 90)
+    tracker.record_position("US", "BBB", 90)
+    watcher = StopLossWatcher(dispatcher, StopLossWatcherConfig(enabled=True, request_interval_seconds=0), tracker=tracker)
+    trader = Mock()
+    trader.get_current_price.return_value = {"current_price": 80, "quoted_at": datetime.now(timezone.utc)}
+    trader.get_holding_quantity.return_value = 10
+    watcher._get_trader = Mock(return_value=trader)
+    assert len(watcher.check_stop_loss_once()) == 2
+    assert not watcher._stop_event.is_set()
+    expected = ["order-one", "order-two"] if multi else ["order-single"]
+    for ticker, result in zip(("AAA", "BBB"), seen):
+        assert ([a.order_id for a in result.accounts] if multi else [result.order_no]) == expected
+        assert tracker.get_position("US", ticker)["execution"]["broker_order_ids"] == expected
