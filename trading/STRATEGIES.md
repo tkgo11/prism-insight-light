@@ -84,6 +84,7 @@ signal_strategy:
   min_reward_risk: 0
   profit_bands: {}
   default_sell_percent: 1.0
+  stop_loss_sell_percent: 1.0
   full_exit_reasons:
     - stop_loss
     - risk_off
@@ -478,6 +479,7 @@ That waiting time is the cooldown.
 
 - `window_minutes`: how long to wait before allowing the same key again.
 - `apply_to_signal_types`: signal types protected by cooldown, such as `BUY`.
+- `runtime_path`: optional local path for cooldown state.
 - `scope`: what counts as "the same thing".
   - `market_ticker` uses market, ticker, and signal type together.
   - `ticker` uses only the ticker.
@@ -507,6 +509,7 @@ Until the note is old, kids cannot run there, or they must be extra careful.
 
 - `risk_off_event_types`: event names that mean danger, such as `RISK_OFF`.
 - `risk_off_window_minutes`: how long the danger note stays active.
+- `runtime_path`: optional local path for risk-off state.
 - `buy_size_multiplier`: how much to multiply BUY size while risk-off is active.
   - `0.0` means block the BUY.
   - `0.5` means use half of the explicit `buy_amount` in the signal.

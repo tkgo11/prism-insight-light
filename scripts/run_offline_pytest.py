@@ -40,6 +40,7 @@ for family in (socket.AF_INET, socket.AF_INET6):
     else:
         raise RuntimeError('offline guard did not deny IP socket')
 print('OFFLINE_SECCOMP_ACTIVE: IPv4/IPv6/packet sockets denied, inherited by subprocesses', flush=True)
+os.environ['PRISM_TESTS_OFFLINE'] = '1'
 os.environ['SIGNAL_FRESH_QUOTE_ENABLED'] = 'false'
 sys.path.insert(0, os.getcwd())
 runpy.run_module("pytest", run_name="__main__", alter_sys=True)

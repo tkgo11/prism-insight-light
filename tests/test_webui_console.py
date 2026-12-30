@@ -100,9 +100,9 @@ def test_log_filter_download_is_bounded_and_masked(monkeypatch, tmp_path):
     assert "attachment" in response.headers["content-disposition"]
     assert "12345678" not in response.text and "hidden-value" not in response.text
     assert response.headers["cache-control"] == "no-store"
-    assert c.get("/logs/download", params={"name": "../../secrets"}).status_code == 400
+    assert c.get("/logs/download", params={"name": "../../secrets"}).status_code == 404
     for params in [{"lines": 10000}, {"q": "a" * 201}, {"level": ".*"}]:
-        assert c.get("/logs/api", params=params).status_code == 422
+        assert c.get("/logs/api", params=params).status_code == 400
 
 
 def test_validated_signal_handoff_simulates_exact_normalized_values():

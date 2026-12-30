@@ -10,7 +10,6 @@ import json
 import logging
 import math
 import os
-import shutil
 import tempfile
 import time
 import threading
@@ -27,7 +26,7 @@ from typing import Any, Optional, Tuple
 
 from .buy_sizing import normalize_amount, normalize_percent
 from .config_paths import active_kis_config_path, runtime_file_path
-from .file_lock import FileLock
+from .file_lock import FileLock, fsync_parent_directory
 
 tenacity_spec = importlib.util.find_spec("tenacity")
 if tenacity_spec is not None:
@@ -128,6 +127,29 @@ KIS_RATE_LIMIT_ERROR_CODES = frozenset(
 )
 KIS_EXPIRED_TOKEN_ERROR_CODE = "EGW00123"
 KIS_TOKEN_EXPIRY_TZ = ZoneInfo("Asia/Seoul")
+
+
+TOKEN_REFRESH_MARGIN_SECONDS = 300
+TOKEN_REFRESH_RETRY_SECONDS = 5
+TOKEN_MAX_LIFETIME_SECONDS = 24 * 60 * 60
+
+
+def _boot_id() -> str | None:
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except OSError:
+        return None
+
+
+_TOKEN_BOOT_ID = _boot_id()
+
+
+def _token_clock() -> tuple[float, float]:
+    return datetime.now(KIS_TOKEN_EXPIRY_TZ).timestamp(), time.monotonic()
+
+
+class _TokenRefreshCooldown(TokenRequestError):
+    """A token refresh was recently attempted without a usable result."""
 
 
 def _nonnegative_int_env(name: str, default: int) -> int:
@@ -531,9 +553,11 @@ def resolve_account(
 
     return accounts[0]
 
+_KISEnv = namedtuple(
+    "KISEnv", "my_app my_sec my_acct my_prod my_htsid my_token my_url my_url_ws"
+)
 _TRENV = None
 _TRENV_LOCK = threading.RLock()
-_last_auth_time = datetime.now()
 _autoReAuth = False
 _DEBUG = False
 _isPaper = False
@@ -592,19 +616,15 @@ def _get_or_create_encryption_key():
     """Generate or load encryption key"""
     key_file = os.path.join(config_root, ".token_key")
 
-    # O_EXCL create-if-absent: no exists-then-create race and no window where
-    # the key file exists with default (potentially world-readable) permissions.
+    # Only token writers call this helper, under the issuance lock. Atomic
+    # publication avoids leaving an empty key if the process dies during creation.
     try:
-        fd = os.open(key_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        with open(key_file, 'rb') as f:
-            return f.read()
-
-    try:
+        key = Path(key_file).read_bytes()
+        Fernet(key)
+        return key
+    except (FileNotFoundError, ValueError):
         key = Fernet.generate_key()
-        os.write(fd, key)
-    finally:
-        os.close(fd)
+        _atomic_write(key_file, key)
 
     if os.name == 'nt':
         # Windows: Set file hidden attribute (mode is ignored by os.open)
@@ -670,31 +690,20 @@ def _save_token_inner(my_token: str, my_expired: str, account_key: Optional[str]
     except ValueError as e:
         raise TokenFileError(f"Invalid expiry date format: {my_expired}") from e
 
-    # Prepare token data
+    issued_wall, issued_monotonic = _token_clock()
     token_data = {
         "token": my_token,
         "valid_date": valid_date.strftime("%Y-%m-%d %H:%M:%S"),
         "created_at": datetime.now().isoformat(),
-        "pid": os.getpid()
+        "pid": os.getpid(),
+        "issued_wall": issued_wall,
+        "issued_monotonic": issued_monotonic,
+        "boot_id": _TOKEN_BOOT_ID,
     }
 
-    # Encrypt token data
-    key = _get_or_create_encryption_key()
-    fernet = Fernet(key)
-    json_string = json.dumps(token_data, indent=2)
-    encrypted_data = fernet.encrypt(json_string.encode('utf-8'))
-
-    # Determine target token file (per-account or global)
-    if account_key:
-        acct_hash = hashlib.sha256(account_key.encode()).hexdigest()[:8]
-        target_token_file = os.path.join(config_root, f"KIS_acct_{acct_hash}.token")
-    else:
-        target_token_file = token_tmp
+    target_token_file = _write_token_record(token_data, account_key)
 
     try:
-        # Use atomic write (temp file + rename)
-        _atomic_write(target_token_file, encrypted_data)
-
         # Set secure file permissions
         _set_secure_file_permissions(target_token_file)
 
@@ -710,15 +719,35 @@ def _save_token_inner(my_token: str, my_expired: str, account_key: Optional[str]
 
 
 
+def _write_token_record(data: dict[str, Any], account_key: str | None) -> str:
+    target = _token_file_for_account(account_key) or Path(token_tmp)
+    try:
+        encrypted = Fernet(_get_or_create_encryption_key()).encrypt(json.dumps(data).encode("utf-8"))
+        _atomic_write(str(target), encrypted)
+    except TokenFileError:
+        raise
+    except Exception as exc:
+        raise TokenFileError("Failed to secure KIS token cache") from exc
+    return str(target)
+
+
+def _write_refresh_marker(account_key: str) -> None:
+    _, monotonic = _token_clock()
+    _write_token_record(
+        {"retry_after": monotonic + TOKEN_REFRESH_RETRY_SECONDS, "boot_id": _TOKEN_BOOT_ID},
+        account_key,
+    )
+
+
 # Check token (token value, token validity 1 day, same token value if applied within 6 hours, notification sent when issued)
-def read_token(account_key: Optional[str] = None) -> Optional[str]:
+def read_token(
+    account_key: Optional[str] = None, *, _for_auth: bool = False, _cleanup: bool = False
+) -> Optional[str]:
     """
     Read and validate token with auto-recovery.
 
     Improvements:
-    - Auto-cleanup of empty token files (Issue #137 root cause)
-    - Auto-cleanup of corrupted/unreadable token files
-    - Auto-cleanup of expired tokens
+    - Removes invalid files when authentication holds the write lock
     - Sorted by modification time (newest first)
     - Cross-platform compatible file deletion
     - Per-account token file isolation via account_key
@@ -760,13 +789,11 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                 # AUTO-RECOVERY: Delete empty files (Issue #137 fix)
                 if file_size == 0:
                     logging.warning(f"⚠️  Found empty token file, deleting: {token_file}")
-                    _delete_token_if_unchanged(token_file, signature)
+                    if _cleanup:
+                        _delete_token_if_unchanged(token_file, signature)
                     continue
 
                 # Try to read and decrypt
-                key = _get_or_create_encryption_key()
-                fernet = Fernet(key)
-
                 token_data = None
                 valid_date_str = None
                 token = None
@@ -777,9 +804,11 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                         encrypted_data = f.read()
                         if not encrypted_data:
                             logging.warning(f"⚠️  Empty token data, deleting: {token_file}")
-                            _delete_token_if_unchanged(token_file, signature)
+                            if _cleanup:
+                                _delete_token_if_unchanged(token_file, signature)
                             continue
-                        decrypted_data = fernet.decrypt(encrypted_data)
+                        key = (Path(config_root) / ".token_key").read_bytes()
+                        decrypted_data = Fernet(key).decrypt(encrypted_data)
                         token_data = json.loads(decrypted_data.decode('utf-8'))
 
                     if token_data and 'valid_date' in token_data and 'token' in token_data:
@@ -794,7 +823,8 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                             content = f.read().strip()
                             if not content:
                                 logging.warning(f"⚠️  Empty legacy token, deleting: {token_file}")
-                                _delete_token_if_unchanged(token_file, signature)
+                                if _cleanup:
+                                    _delete_token_if_unchanged(token_file, signature)
                                 continue
                             token_data = json.loads(content)
 
@@ -808,7 +838,8 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                                 content = f.read().strip()
                                 if not content:
                                     logging.warning(f"⚠️  Empty YAML token, deleting: {token_file}")
-                                    _delete_token_if_unchanged(token_file, signature)
+                                    if _cleanup:
+                                        _delete_token_if_unchanged(token_file, signature)
                                     continue
                                 tkg_tmp = yaml.safe_load(content)
 
@@ -818,13 +849,25 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                         except Exception as yaml_error:
                             # AUTO-RECOVERY: Delete corrupted files
                             logging.warning(f"⚠️  Corrupted token file, deleting: {token_file} ({yaml_error})")
-                            _delete_token_if_unchanged(token_file, signature)
+                            if _cleanup:
+                                _delete_token_if_unchanged(token_file, signature)
                             continue
+
+                if token_data and "retry_after" in token_data:
+                    _, monotonic = _token_clock()
+                    remaining = token_data["retry_after"] - monotonic
+                    if (
+                        _for_auth and token_data.get("boot_id") == _TOKEN_BOOT_ID
+                        and 0 < remaining <= TOKEN_REFRESH_RETRY_SECONDS
+                    ):
+                        raise _TokenRefreshCooldown("KIS token refresh is cooling down after an unsuccessful attempt")
+                    continue
 
                 # Validate token data
                 if not valid_date_str or not token:
                     logging.warning(f"⚠️  Invalid token data (missing fields), deleting: {token_file}")
-                    _delete_token_if_unchanged(token_file, signature)
+                    if _cleanup:
+                        _delete_token_if_unchanged(token_file, signature)
                     continue
 
                 # Check expiry
@@ -832,28 +875,46 @@ def read_token(account_key: Optional[str] = None) -> Optional[str]:
                     valid_date = datetime.strptime(valid_date_str, "%Y-%m-%d %H:%M:%S")
                 except ValueError:
                     logging.warning(f"⚠️  Invalid date format in token, deleting: {token_file}")
-                    _delete_token_if_unchanged(token_file, signature)
+                    if _cleanup:
+                        _delete_token_if_unchanged(token_file, signature)
                     continue
 
-                if not _is_token_expired(valid_date):
+                wall, monotonic = _token_clock()
+                expiry = valid_date.replace(tzinfo=KIS_TOKEN_EXPIRY_TZ).timestamp()
+                issued_wall = (token_data or {}).get("issued_wall")
+                issued_monotonic = (token_data or {}).get("issued_monotonic")
+                if issued_wall is not None and issued_monotonic is not None:
+                    elapsed = monotonic - issued_monotonic
+                    if elapsed < 0 or token_data.get("boot_id") != _TOKEN_BOOT_ID:
+                        continue  # The issuing monotonic clock is no longer available.
+                    now = max(wall, issued_wall + elapsed)
+                    expiry = min(expiry, issued_wall + TOKEN_MAX_LIFETIME_SECONDS)
+                else:
+                    now = wall
+                    # Replace legacy cache entries on first authenticated use.
+                    # They have no rollback-safe lifetime.
+                    if _for_auth:
+                        continue
+
+                if expiry - now > TOKEN_REFRESH_MARGIN_SECONDS:
                     logging.info(f"✅ Valid token found (expires: {valid_date})")
                     return token
-                else:
-                    # AUTO-RECOVERY: Delete expired tokens
-                    logging.info(f"⏰ Token expired at {valid_date}, deleting: {token_file}")
-                    _delete_token_if_unchanged(token_file, signature)
-                    continue
 
+            except _TokenRefreshCooldown:
+                raise
             except Exception as file_error:
                 # AUTO-RECOVERY: Delete unreadable files
                 logging.warning(f"⚠️  Error reading token file, deleting: {token_file} ({file_error})")
-                _delete_token_if_unchanged(token_file, signature)
+                if _cleanup:
+                    _delete_token_if_unchanged(token_file, signature)
                 continue
 
         # No valid token found after checking all files
         logging.info("No valid token found after checking all files")
         return None
 
+    except _TokenRefreshCooldown:
+        raise
     except Exception as e:
         logging.error(f"Error in read_token: {e}")
         return None
@@ -1162,24 +1223,8 @@ def _atomic_write(file_path_str: str, data: bytes) -> bool:
         if os.name != 'nt':
             os.chmod(temp_path, 0o600)
 
-        # Windows: Must delete target file before rename
-        if os.name == 'nt' and file_path.exists():
-            for attempt in range(3):
-                try:
-                    file_path.unlink()
-                    break
-                except PermissionError:
-                    time.sleep(0.1 * (attempt + 1))
-            else:
-                # If can't delete, try moving to backup
-                backup_path = file_path.with_suffix('.old')
-                try:
-                    shutil.move(str(file_path), str(backup_path))
-                except Exception:
-                    raise TokenFileError(f"Cannot replace locked file: {file_path}")
-
-        # Atomic rename
-        shutil.move(temp_path, str(file_path))
+        os.replace(temp_path, file_path)
+        fsync_parent_directory(file_path)
         return True
 
     except Exception as e:
@@ -1194,7 +1239,7 @@ def _atomic_write(file_path_str: str, data: bytes) -> bool:
 
 # Check token validity time and reissue if expired
 def _getBaseHeader():
-    if _autoReAuth:
+    if _autoReAuth or isinstance(_TRENV, _KISEnv):
         # Re-authenticate with the account that established the current
         # context; a hardcoded account would silently switch credentials
         # mid-request (and recurse through auth -> _getBaseHeader -> reAuth).
@@ -1228,10 +1273,6 @@ def authenticate_and_get_env(**kwargs):
 
 # Get: App key, App secret, Account number (8 digits), Account product code (2 digits), Token, Domain
 def _setTRENV(cfg):
-    nt1 = namedtuple(
-        "KISEnv",
-        ["my_app", "my_sec", "my_acct", "my_prod", "my_htsid", "my_token", "my_url", "my_url_ws"],
-    )
     d = {
         "my_app": cfg["my_app"],  # App key
         "my_sec": cfg["my_sec"],  # App secret
@@ -1247,7 +1288,7 @@ def _setTRENV(cfg):
 
     # print(cfg['my_app'])
     global _TRENV
-    _TRENV = nt1(**d)
+    _TRENV = _KISEnv(**d)
 
 
 def isPaperTrading():  # Paper trading
@@ -1326,6 +1367,8 @@ def auth(
     account_name=None,
     account_index=None,
     account_key=None,
+    *,
+    _rejected_token: str | None = None,
 ):
     """
     Authenticate with KIS API and obtain access token.
@@ -1390,101 +1433,65 @@ def auth(
     p["appkey"] = app_key
     p["appsecret"] = app_secret
 
-    # Check for existing valid token (per-account, keyed by resolved account)
-    saved_token = read_token(account_key=token_account_key)
-
-    if saved_token is None:
-        # Single-flight issuance: hold the token-write lock across re-read,
-        # request, and save so concurrent processes cannot mint duplicate
-        # tokens (KIS penalizes repeated issuance).
+    with _TRENV_LOCK:
         try:
             with _token_write_lock():
-                # Re-check under the lock: another process may have minted one.
-                saved_token = read_token(account_key=token_account_key)
+                # Compare the rejected bearer against the current file under
+                # the same lock that covers token issuance and publication.
+                saved_token = read_token(account_key=token_account_key, _for_auth=True, _cleanup=True)
 
-                if saved_token is None:
-                    # No valid token - request new one
-                    token_url = f"{_cfg[svr]}/oauth2/tokenP"
-                    logging.info(f"Requesting new token from KIS API ({svr} mode)...")
-
+                if saved_token is None or saved_token == _rejected_token:
+                    # Publish the attempt before calling KIS, including when a
+                    # still-time-valid token was explicitly rejected. A sibling
+                    # or a restarted worker will see the same cooldown.
+                    _write_refresh_marker(token_account_key)
                     try:
-                        # Use retry logic for transient failures. Token issuance
-                        # uses static headers only: _getBaseHeader() would inject
-                        # the PREVIOUS account's authorization/appkey/appsecret
-                        # alongside this account's credentials.
+                        token_url = f"{_cfg[svr]}/oauth2/tokenP"
                         result = _request_token_with_retry(token_url, p, copy.deepcopy(_base_headers))
-
                         minted_token = result.get("access_token")
                         my_expired = result.get("access_token_token_expired")
-
                         if not minted_token or not my_expired:
-                            raise TokenRequestError(
-                                "Invalid response from KIS API: missing token or expiry",
-                                status_code=200,
-                                response_text=str(result)
-                            )
-
-                        # Save the new token (per-account, keyed by resolved account)
+                            raise TokenRequestError("KIS token response is missing a token or expiry")
+                        if minted_token == _rejected_token:
+                            raise TokenRequestError("KIS returned the rejected token")
+                        expiry = datetime.strptime(my_expired, "%Y-%m-%d %H:%M:%S")
+                        wall, _ = _token_clock()
+                        if expiry.replace(tzinfo=KIS_TOKEN_EXPIRY_TZ).timestamp() - wall <= TOKEN_REFRESH_MARGIN_SECONDS:
+                            raise TokenRequestError("KIS token has insufficient remaining lifetime")
                         _save_token_inner(minted_token, my_expired, account_key=token_account_key)
-                        saved_token = minted_token
-                        logging.info(f"✅ New token obtained and saved (expires: {my_expired})")
-
-                    except TokenRequestError as e:
-                        logging.error(f"❌ Token request failed: {e}")
-                        logging.error(f"   Status Code: {e.status_code}")
-                        logging.error(f"   Response: {e.response_text}")
-                        # Re-raise with clear error message
-                        raise
-
-                    except TokenFileError:
-                        # Token persistence failures keep their dedicated contract so
-                        # callers can distinguish disk problems from KIS API failures.
-                        raise
-
-                    except Exception as e:
-                        logging.error(f"❌ Unexpected error during token request: {e}")
-                        raise TokenRequestError(f"Unexpected error: {e}")
+                        saved_token = read_token(account_key=token_account_key, _for_auth=True, _cleanup=True)
+                        if saved_token is None:
+                            raise TokenRequestError("KIS token became unusable during refresh")
+                    except Exception as exc:
+                        # A slow failure may outlast the pre-request marker.
+                        # Renew the cooldown without masking the original error.
+                        try:
+                            _write_refresh_marker(token_account_key)
+                        except TokenFileError:
+                            logging.exception("Unable to persist KIS refresh cooldown")
+                        if isinstance(exc, (TokenRequestError, TokenFileError)):
+                            raise
+                        raise TokenRequestError("Unexpected error during KIS token request") from exc
         except TimeoutError as lock_timeout:
-            # The lock holder may have minted a token while we waited; prefer a
-            # fresh on-disk token over failing with a raw lock timeout.
-            saved_token = read_token(account_key=token_account_key)
-            if saved_token is None:
+            # A sibling may have completed issuance while we waited.
+            saved_token = read_token(account_key=token_account_key, _for_auth=True)
+            if saved_token is None or saved_token == _rejected_token:
                 raise TokenRequestError(
                     "Timed out waiting for the KIS token issuance lock"
                 ) from lock_timeout
 
-    my_token = saved_token
-    if saved_token is not None:
-        logging.info("✅ Using existing valid token")
-
-    # Set up environment with token
-    changeTREnv(
-        my_token,
-        svr,
-        product,
-        account_name=account_name,
-        account_index=account_index,
-        account_key=account_key,
-    )
-
-    global _last_auth_time
-    _last_auth_time = datetime.now()
-
-    if _DEBUG:
-        print(f"[{_last_auth_time}] => get AUTH Key completed!")
+        changeTREnv(
+            saved_token,
+            svr,
+            product,
+            account_name=account_name,
+            account_index=account_index,
+            account_key=account_key,
+        )
 
 
-# end of initialize, token reissue, token validity 1 day on issuance
-# Saves to _last_auth_time on program execution to check validity, reissues token on expiry
 def reAuth(svr="prod", product=DEFAULT_PRODUCT_CODE, account_name=None, account_index=None, account_key=None):
-    n2 = datetime.now()
-    # BUG FIX: Changed .seconds to .total_seconds()
-    # .seconds only returns seconds within the current day (0-86399)
-    # .total_seconds() returns the total duration in seconds
-    # Also reduced to 23 hours (82800s) for safety margin before 24h expiry
-    if (n2 - _last_auth_time).total_seconds() >= 82800:  # 23 hours (safety margin)
-        logging.info("Token approaching expiry, re-authenticating...")
-        auth(svr, product, account_name=account_name, account_index=account_index, account_key=account_key)
+    auth(svr, product, account_name=account_name, account_index=account_index, account_key=account_key)
 
 
 def getTREnv():
@@ -1630,18 +1637,16 @@ def _is_kis_expired_token_response(res) -> bool:
         return False
 
 
-def _refresh_after_expired_token_response() -> None:
-    """Force token reissue after KIS reports EGW00123 for the active account."""
-    context = dict(_CURRENT_AUTH_CONTEXT)
-    account_key = context.get("account_key")
-    token_account_key = context.get("token_account_key")
-    _discard_saved_token(account_key=token_account_key)
+def _refresh_after_expired_token_response(context: dict[str, Any], authorization: str | None) -> None:
+    """Refresh the account and bearer used by the rejected request."""
+    rejected_token = authorization.removeprefix("Bearer ") if authorization else None
     auth(
         svr=context.get("svr", "prod"),
         product=context.get("product", DEFAULT_PRODUCT_CODE),
         account_name=context.get("account_name"),
         account_index=context.get("account_index"),
-        account_key=account_key,
+        account_key=context.get("account_key"),
+        _rejected_token=rejected_token,
     )
 
 
@@ -1669,14 +1674,17 @@ def _request_once(url: str, headers: dict[str, Any], params: dict[str, Any], *, 
 def _url_fetch(
         api_url, ptr_id, tr_cont, params, appendHeaders=None, postFlag=False, hashFlag=True
 ):
-    url = f"{getTREnv().my_url}{api_url}"
-
-    headers = _getBaseHeader()  # Organize basic header values
+    global _TRENV, _CURRENT_AUTH_CONTEXT, _isPaper, _smartSleep
+    with _TRENV_LOCK:
+        url = f"{getTREnv().my_url}{api_url}"
+        headers = _getBaseHeader()
+        auth_context = dict(_CURRENT_AUTH_CONTEXT)
+        paper_trading = isPaperTrading()
 
     # Set additional Headers
     tr_id = ptr_id
     if ptr_id and ptr_id[0] in ("T", "J", "C"):  # Check TR id for live trading
-        if isPaperTrading():  # Identify TR id for paper trading
+        if paper_trading:  # Identify TR id for paper trading
             tr_id = "V" + ptr_id[1:]
 
     headers["tr_id"] = tr_id  # Transaction TR id
@@ -1727,7 +1735,15 @@ def _url_fetch(
                 tr_id,
             )
             try:
-                _refresh_after_expired_token_response()
+                with _TRENV_LOCK:
+                    active = (_TRENV, _CURRENT_AUTH_CONTEXT, _isPaper, _smartSleep)
+                    different_account = auth_context.get("account_key") != _CURRENT_AUTH_CONTEXT.get("account_key")
+                    try:
+                        _refresh_after_expired_token_response(auth_context, headers.get("authorization"))
+                        headers = _getBaseHeader()
+                    finally:
+                        if different_account:
+                            _TRENV, _CURRENT_AUTH_CONTEXT, _isPaper, _smartSleep = active
             except Exception as refresh_error:
                 logging.error(
                     "Failed to refresh KIS token after %s for %s (TR %s): %s",
@@ -1737,7 +1753,6 @@ def _url_fetch(
                     refresh_error,
                 )
                 return response
-            headers = _getBaseHeader()
             headers["tr_id"] = tr_id
             headers["custtype"] = "P"
             headers["tr_cont"] = tr_cont
