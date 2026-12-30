@@ -56,6 +56,6 @@ def summarize_activity(path: Path | None = None) -> dict[str, Any]:
                       truncated=len(items) > MAX_DISPLAY_ITEMS)
     except FileNotFoundError:
         pass
-    except (OSError, ValueError, UnicodeError, RecursionError):
+    except Exception:  # noqa: BLE001 - safe UI boundary
         result.update(ok=False, error="Execution ledger unavailable or invalid. Inspect the runtime file locally; no state was changed.")
     return result

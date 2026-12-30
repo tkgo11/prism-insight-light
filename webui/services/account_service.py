@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import math
+import hashlib
+import hmac
+import secrets as secret_tokens
 import os
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -13,7 +17,9 @@ from trading.config_paths import EXAMPLE_CONFIG_PATH, runtime_file_path, writabl
 from trading.file_lock import FileLock
 from trading.schema import infer_market
 from trading.strategy_names import WEBUI_EDITABLE_STRATEGY_NAMES
-from webui.services.masking import mask_secret_value
+from webui.services.masking import mask_secret_value, mask_dto, safe_path_label, is_sensitive_key
+
+_SELECTOR_KEY = secret_tokens.token_bytes(32)
 
 CONFIG_PATH = writable_kis_config_path()
 _CONFIG_LOCK_PATH = runtime_file_path(Path("runtime") / "kis_config_webui.lock")
@@ -96,7 +102,7 @@ def _mask_account(account: str | None, product: str | None = None) -> str:
     if not account:
         return "missing"
     base = mask_secret_value(str(account), keep=2)
-    return f"{base}-{product}" if product else base
+    return f"{base}-{mask_dto(product, os.environ)}" if product else base
 
 
 def _safe_scalar(value: Any) -> Any:
@@ -105,8 +111,44 @@ def _safe_scalar(value: Any) -> Any:
     return str(value)
 
 
+
+def _config_secrets(data: Any) -> dict[str, str]:
+    values = dict(os.environ)
+    def collect(value: Any) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if is_sensitive_key(str(key)) and isinstance(item, (str, int)) and not isinstance(item, bool):
+                    values[f"secret_{len(values)}"] = str(item)
+                else:
+                    collect(item)
+        elif isinstance(value, list):
+            for item in value:
+                collect(item)
+    collect(data)
+    return values
+
+def _account_selector(index: int, name: str) -> str:
+    return hmac.new(_SELECTOR_KEY, f"{index}:{name}".encode(), hashlib.sha256).hexdigest()
+
+
+def resolve_account_selector(selector: str) -> str:
+    if not selector:
+        return ""
+    if not re.fullmatch(r"[0-9a-f]{64}", selector):
+        raise ValueError("Account selection is invalid or has changed; reload the page")
+    data = load_config()
+    accounts = data.get("accounts") if isinstance(data.get("accounts"), list) else []
+    for index, account in enumerate(accounts):
+        if isinstance(account, dict):
+            name = str(account.get("name") or account.get("id") or f"account-{index + 1}")
+            if hmac.compare_digest(_account_selector(index, name), selector):
+                return name
+    raise ValueError("Account selection is invalid or has changed; reload the page")
+
+
 def list_accounts() -> dict[str, Any]:
     data, config_error = _load_config_for_view()
+    secrets = _config_secrets(data)
     accounts = data.get("accounts") if isinstance(data.get("accounts"), list) else []
     safe_accounts: list[dict[str, Any]] = []
     for index, account in enumerate(accounts):
@@ -119,7 +161,8 @@ def list_accounts() -> dict[str, Any]:
         safe_accounts.append(
             {
                 "index": index,
-                "name": str(account.get("name") or f"account-{index + 1}"),
+                "selector": _account_selector(index, str(account.get("name") or account.get("id") or f"account-{index + 1}")),
+                "name": str(account.get("name") or account.get("id") or f"account-{index + 1}"),
                 "mode": mode,
                 "market": market,
                 "market_label": "KR + US" if market in {"all", "both"} else market.upper(),
@@ -137,17 +180,17 @@ def list_accounts() -> dict[str, Any]:
         )
     return {
         "ok": config_error is None,
-        "path_label": active_config_path().name,
+        "path_label": safe_path_label(str(active_config_path()), secrets),
         "using_example": active_config_path() == EXAMPLE_CONFIG_PATH,
         "writable": config_writable(),
-        "default_mode": str(data.get("default_mode") or "demo"),
+        "default_mode": mask_dto(str(data.get("default_mode") or "demo"), secrets),
         "auto_trading": bool(data.get("auto_trading")),
         "multi_account_trading_enabled": bool(
             (data.get("multi_account_trading") or {}).get("enabled", False)
             if isinstance(data.get("multi_account_trading"), dict)
             else data.get("multi_account_trading", False)
         ),
-        "accounts": safe_accounts,
+        "accounts": [mask_dto({k: v for k, v in account.items() if k != "selector"}, secrets) | {"selector": account["selector"]} for account in safe_accounts],
         "count": len(safe_accounts),
         "error": config_error,
     }
@@ -155,6 +198,7 @@ def list_accounts() -> dict[str, Any]:
 
 def get_config_editor_model() -> dict[str, Any]:
     data, config_error = _load_config_for_view()
+    secrets = _config_secrets(data)
     safe_fields = []
     for name, expected_type in EDITABLE_TOP_LEVEL_FIELDS.items():
         if name == "multi_account_trading_enabled":
@@ -162,7 +206,11 @@ def get_config_editor_model() -> dict[str, Any]:
             value = configured.get("enabled", False) if isinstance(configured, dict) else configured
         else:
             value = data.get(name)
-        safe_fields.append({"name": name, "value": "" if value is None else str(value), "type": expected_type.__name__})
+        try:
+            validated = _coerce_value(name, str(value)) if value is not None else None
+        except (TypeError, ValueError, OverflowError):
+            validated = None
+        safe_fields.append({"name": name, "value": "" if validated is None else str(validated), "type": expected_type.__name__})
     strategy = data.get("signal_strategy") if isinstance(data.get("signal_strategy"), dict) else {}
     current_strategy_name = str(strategy.get("name") or "")
     strategy_names = list(WEBUI_EDITABLE_STRATEGY_NAMES)
@@ -171,15 +219,15 @@ def get_config_editor_model() -> dict[str, Any]:
     return {
         "ok": config_error is None,
         "error": config_error,
-        "path_label": active_config_path().name,
+        "path_label": safe_path_label(str(active_config_path()), secrets),
         "using_example": active_config_path() == EXAMPLE_CONFIG_PATH,
         "writable": config_writable(),
         "fields": safe_fields,
-        "strategy": {
+        "strategy": mask_dto({
             "name": current_strategy_name,
             "split_count": str(strategy.get("split_count") or "1"),
-        },
-        "strategy_names": strategy_names,
+        }, secrets),
+        "strategy_names": mask_dto(strategy_names, secrets),
         "editable_strategy_names": WEBUI_EDITABLE_STRATEGY_NAMES,
         "accounts": list_accounts()["accounts"],
     }
@@ -274,7 +322,7 @@ def _update_config_fields_locked(fields: dict[str, str], strategy: dict[str, str
     if mode not in {"demo", "real"}:
         raise ValueError("resulting default_mode must be demo or real")
     path = save_config(data)
-    return {"ok": True, "path_label": path.name, "config": get_config_editor_model(), "error": None}
+    return {"ok": True, "path_label": safe_path_label(str(path)), "config": get_config_editor_model(), "error": None}
 
 
 def build_manual_signal(*, action: str, ticker: str, price: float, company_name: str = "", market: str = "auto") -> dict[str, Any]:

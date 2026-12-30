@@ -23,7 +23,7 @@
       <label for="order-company">Company<input id="order-company" name="company_name" placeholder="Optional display name"></label>
       <label for="order-market">Market<select id="order-market" name="market"><option value="auto">Auto-detect</option><option value="KR">KR</option><option value="US">US</option></select></label>
       <label for="order-mode">Mode<select id="order-mode" name="trading_mode"><option value="">Config default</option><option value="demo">Demo</option><option value="real">Real</option></select></label>
-      <label class="span-2" for="order-account">Account<select id="order-account" name="account_name"><option value="">Primary account for market</option>{% for account in accounts.accounts %}<option value="{{ account.name }}">{{ account.name }} · {{ account.market_label }} · {{ account.mode }} · {{ 'Enabled' if account.enabled else 'Disabled' }}</option>{% endfor %}</select></label>
+      <label class="span-2" for="order-account">Account<select id="order-account" name="account_name"><option value="">Primary account for market</option>{% for account in accounts.accounts %}<option value="{{ account.selector }}">{{ account.name }} · {{ account.market_label }} · {{ account.mode }} · {{ 'Enabled' if account.enabled else 'Disabled' }}</option>{% endfor %}</select></label>
       <label class="span-2" for="order-arm">Arming phrase<input id="order-arm" name="arm_phrase" autocomplete="off" placeholder="BUY: {{ trade_guard.arm_phrase }} / SELL ALL: {{ trade_guard.sell_all_phrase }}"></label>
       <p class="field-hint span-2">A live ticket is single-use and expires after a short interval. Dry-run results do not send an order.</p>
       <button class="btn danger span-2" type="submit">Submit guarded order</button>

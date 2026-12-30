@@ -27,21 +27,20 @@ _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
 _JSON_SECRET_RE = re.compile(
     r'(?i)("(?:private_key|private_key_id|client_secret|token|access_token|refresh_token|app_key|app_secret|my_app|my_sec|password|credential)"\s*:\s*")([^"]+)(")'
 )
-_ENV_SECRET_RE = re.compile(
-    r"(?im)^([A-Z0-9_]*(?:SECRET|TOKEN|PASSWORD|PRIVATE|CREDENTIAL|KEY)[A-Z0-9_]*\s*=\s*)(.+)$"
-)
-_YAML_SECRET_RE = re.compile(
-    r"(?im)^(\s*(?:[A-Za-z0-9_-]*(?:secret|token|password|credential|private|key)[A-Za-z0-9_-]*|my_app|my_sec|account|cano)\s*:\s*)(.+)$"
-)
+_ENV_SECRET_RE = re.compile(r"(?im)^([A-Z0-9_]+)([ \t]*=[ \t]*)([^\n]+)$")
+_YAML_SECRET_RE = re.compile(r"(?m)^([ \t]*)([A-Za-z0-9_-]+)([ \t]*:[ \t]*)([^\n]+)$")
+_BLOCK_SECRET_RE = re.compile(r"^([ \t]*)([\w-]+)([ \t]*:[ \t]*[|>][ \t]*\n)$")
 _LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9_\-]{24,}\b")
-_ACCOUNT_RE = re.compile(r"\b\d{8}(?:-?\d{2})?\b")
+_ACCOUNT_RE = re.compile(r"\b\d{8}(?:[- ]?\d{2})?\b")
+_HOME_PATH_RE = re.compile(r"(?<![\w])(?:/home/[^/\s]+|/Users/[^/\s]+|/root)(?:/[^\s\"\']*)?")
+_INLINE_SECRET_RE = re.compile(r"(?<![\w-])([\w-]+)([ \t]*[=:][ \t]*)([^\s,;]+)")
 
 
 def is_sensitive_key(key: str) -> bool:
     normalized = key.lower()
     if key in _SAFE_PUBLIC_KEYS:
         return False
-    return any(word in normalized for word in _SECRET_KEYWORDS) or normalized in {"my_app", "my_sec", "account", "cano"}
+    return any(word in normalized for word in _SECRET_KEYWORDS) or normalized in {"my_app", "my_sec", "account", "account_id", "cano"}
 
 
 def mask_secret_value(value: object, *, keep: int = 4) -> str:
@@ -55,16 +54,16 @@ def mask_secret_value(value: object, *, keep: int = 4) -> str:
     return f"{text[:keep]}{'*' * 8}{text[-keep:]}"
 
 
-def safe_path_label(path_value: str | None) -> str:
+def safe_path_label(path_value: str | None, extra_values: Mapping[str, str] | None = None) -> str:
     if not path_value:
         return "missing"
     try:
-        return Path(path_value).name or "configured"
+        return mask_text(Path(path_value).name, extra_values or os.environ) or "configured"
     except Exception:  # noqa: BLE001 - defensive display only
         return "configured"
 
 
-def config_item(name: str, value: object | None) -> dict[str, object]:
+def config_item(name: str, value: object | None, extra_values: Mapping[str, str] | None = None) -> dict[str, object]:
     configured = value is not None and (
         not isinstance(value, str) or bool(value.strip())
     )
@@ -72,11 +71,11 @@ def config_item(name: str, value: object | None) -> dict[str, object]:
     if not configured:
         item["value"] = "missing"
     elif name.endswith("PATH"):
-        item["value"] = safe_path_label(str(value))
+        item["value"] = safe_path_label(str(value), extra_values)
     elif is_sensitive_key(name):
         item["value"] = mask_secret_value(value)
     else:
-        item["value"] = str(value)
+        item["value"] = mask_text(value, extra_values or os.environ)
     return item
 
 
@@ -92,17 +91,33 @@ def allowlisted_env_status(env: Mapping[str, str] | None = None) -> list[dict[st
         "WEBUI_PORT",
         "WEBUI_ALLOW_NON_LOOPBACK",
     ]
-    return [config_item(name, source.get(name)) for name in names]
+    return [config_item(name, source.get(name), {**os.environ, **source}) for name in names]
 
 
 def mask_text(text: object, extra_values: Mapping[str, str] | None = None) -> str:
     """Best-effort masking for logs/errors; config DTOs must still be allowlisted."""
     masked = "" if text is None else str(text)
+    lines = masked.splitlines(keepends=True)
+    output = []
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        match = _BLOCK_SECRET_RE.match(line)
+        output.append(line)
+        index += 1
+        if match and is_sensitive_key(match.group(2)) and index < len(lines) and lines[index].startswith((" ", "\t")):
+            output.append("[MASKED]\n")
+            while index < len(lines) and lines[index].startswith((" ", "\t")):
+                index += 1
+    masked = "".join(output)
+    masked = _HOME_PATH_RE.sub("[MASKED_PATH]", masked)
     masked = _PRIVATE_KEY_RE.sub("[MASKED_PRIVATE_KEY]", masked)
     masked = _BEARER_RE.sub("Bearer [MASKED_TOKEN]", masked)
     masked = _JSON_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]{m.group(3)}", masked)
-    masked = _YAML_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]", masked)
-    masked = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}[MASKED]", masked)
+    masked = _YAML_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{m.group(3)}[MASKED]" if is_sensitive_key(m.group(2)) else m.group(0), masked)
+    masked = _ENV_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[MASKED]" if is_sensitive_key(m.group(1)) else m.group(0), masked)
+
+    masked = _INLINE_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[MASKED]" if is_sensitive_key(m.group(1)) else m.group(0), masked)
 
     if extra_values:
         for key, value in extra_values.items():
@@ -117,3 +132,15 @@ def mask_text(text: object, extra_values: Mapping[str, str] | None = None) -> st
 
 def escape_masked_text(text: object, extra_values: Mapping[str, str] | None = None) -> str:
     return html.escape(mask_text(text, extra_values=extra_values))
+
+
+def mask_dto(value: object, extra_values: Mapping[str, str] | None = None) -> object:
+    """Mask untrusted display fields without changing numeric DTO values."""
+    if isinstance(value, dict):
+        return {key: (mask_secret_value(item) if is_sensitive_key(str(key)) and isinstance(item, str)
+                      else mask_dto(item, extra_values)) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [mask_dto(item, extra_values) for item in value]
+    if isinstance(value, str):
+        return mask_text(value, extra_values)[:4096]
+    return value
