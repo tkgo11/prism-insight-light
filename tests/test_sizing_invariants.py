@@ -1,11 +1,13 @@
 """Deterministic sizing invariants; all broker boundaries are mocked."""
 import math
 import random
+from types import SimpleNamespace
+from unittest.mock import Mock
 from decimal import Decimal
 
 import pytest
 
-from trading.buy_sizing import affordable_whole_shares, build_buy_sizing, resolve_buy_amount
+from trading.buy_sizing import SignalSizingError, affordable_whole_shares, build_buy_sizing, resolve_buy_amount
 from trading.domestic import DomesticStockTrading, align_krx_tick_price, get_krx_tick_size
 from trading.schema import SignalValidationError, parse_signal_payload
 from trading.us import USStockTrading
@@ -15,8 +17,12 @@ def test_percent_budget_never_exceeds_verified_cash():
     rng = random.Random(18271)
     sizing = build_buy_sizing(asset_percent=37)
     for cash in [0, -1, None] + [rng.uniform(0, 1e6) for _ in range(100)]:
-        result = resolve_buy_amount(sizing, account_summary={"total_eval_amount": 1e6, "available_amount": cash}, fallback_amount=100, currency="USD")
-        assert 0 <= result <= max(0, cash or 0)
+        if not cash or cash < 0:
+            with pytest.raises(SignalSizingError):
+                resolve_buy_amount(sizing, account_summary={"total_eval_amount": 1e6, "available_amount": cash}, fallback_amount=100, currency="USD")
+        else:
+            result = resolve_buy_amount(sizing, account_summary={"total_eval_amount": 1e6, "available_amount": cash}, fallback_amount=100, currency="USD")
+            assert 0 <= result <= cash
 
 
 @pytest.mark.parametrize("market,ticker", [("KR", "005930"), ("US", "AAPL")])
@@ -61,10 +67,19 @@ def test_us_quantity_uses_submitted_cent_price(method):
     trader._resolve_buy_amount = lambda amount: amount
     trader._resolve_orderable_usd = lambda ticker, amount, price, exchange: (amount, {})
     trader.is_reserved_order_available = lambda: True
-    trader._request = lambda *args, **kwargs: pytest.fail("order exceeds cash")
+    trader.mode = "demo"
+    trader.trenv = SimpleNamespace(my_acct="fixture", my_prod="01")
+    receipt = Mock()
+    receipt.isOK.return_value = True
+    receipt.getBody.return_value = SimpleNamespace(output={"ODNO": "fixture"})
+    trader._request = Mock(return_value=receipt)
     result = getattr(trader, method)("AAPL", limit_price=1.006, buy_amount=1.006)
-    assert not result["success"]
-    assert result["quantity"] == 0
+    assert result["success"]
+    params = trader._request.call_args.args[2]
+    price_key, qty_key = (("OVRS_ORD_UNPR", "ORD_QTY") if method == "buy_limit_price"
+                          else ("FT_ORD_UNPR3", "FT_ORD_QTY"))
+    assert Decimal(params[price_key]) == Decimal("1.00")
+    assert Decimal(params[price_key]) * int(params[qty_key]) <= Decimal("1.006")
 
 
 def test_share_count_does_not_round_up_at_float_boundary():

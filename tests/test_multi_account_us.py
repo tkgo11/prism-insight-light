@@ -665,7 +665,7 @@ def test_us_account_total_assets_include_usd_cash():
             )
 
     trader._request = lambda *args, **kwargs: Response()
-    trader.get_portfolio = lambda: [
+    trader.get_portfolio = lambda *, raise_on_error: [
         {"eval_amount": 1_000.0, "profit_amount": 100.0, "avg_price": 90.0, "quantity": 10}
     ]
 

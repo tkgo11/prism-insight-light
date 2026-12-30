@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import logging
 import math
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
-logger = logging.getLogger(__name__)
+
+class SignalSizingError(ValueError):
+    """Pre-submission sizing rejection: no broker order has been sent."""
 
 
 @dataclass(frozen=True)
@@ -77,17 +78,32 @@ def resolve_buy_amount(
     if not config.uses_asset_percent:
         return float(config.fixed_amount if config.fixed_amount is not None else fallback_amount)
 
-    percent = config.asset_percent or 0
     summary = account_summary or {}
     try:
-        total_assets = float(summary.get("total_eval_amount") or 0)
-        available_amount = float(summary.get("available_amount") or 0)
-    except (TypeError, ValueError, OverflowError):
-        return 0.0
-    if not all(math.isfinite(v) and v > 0 for v in (total_assets, available_amount, percent)):
-        logger.warning("Cannot resolve percent buy amount without positive verified assets and cash for %s", currency)
-        return 0.0
-    return min(total_assets * (percent / 100), available_amount)
+        percent = float(config.asset_percent or 0)
+        raw_assets = summary.get("total_eval_amount") or 0
+        raw_cash = summary.get("available_amount") or 0
+        total_assets = float(raw_assets)
+        available_amount = float(raw_cash)
+        decimal_assets = Decimal(str(raw_assets))
+        decimal_cash = Decimal(str(raw_cash))
+    except (TypeError, ValueError, OverflowError, InvalidOperation) as exc:
+        raise SignalSizingError(f"Asset-percent BUY requires verified {currency} balances") from exc
+    if (
+        not math.isfinite(total_assets) or total_assets <= 0
+        or not math.isfinite(available_amount) or available_amount <= 0
+        or not math.isfinite(percent) or not 0 < percent <= 100
+    ):
+        raise SignalSizingError(
+            f"Asset-percent BUY requires verified {currency} assets and positive orderable cash"
+        )
+    percent_amount = decimal_assets * Decimal(str(percent)) / Decimal(100)
+    capped = min(percent_amount, decimal_cash)
+    amount = float(capped)
+    # The adapters interpret floats by their decimal string; never round a cap up.
+    if Decimal(str(amount)) > capped:
+        amount = math.nextafter(amount, 0.0)
+    return amount
 
 
 def affordable_whole_shares(amount: float, price: float) -> int:

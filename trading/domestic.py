@@ -28,6 +28,7 @@ from .kis_auth import (
     TokenRequestError
 )
 from .buy_sizing import affordable_whole_shares, build_buy_sizing, resolve_buy_amount
+from .signal_sizing import partial_sell_quantity
 from .execution_outcome import (
     PortfolioInquiryError,
     classify_broker_result,
@@ -1517,7 +1518,7 @@ class DomesticStockTrading:
                             if not 0 < sell_fraction <= 1:
                                 result['message'] = 'sell_fraction must be greater than 0 and at most 1'
                                 return result
-                            holding_quantity = math.floor(holding_quantity * sell_fraction)
+                            holding_quantity = partial_sell_quantity(holding_quantity, sell_fraction)
                             if holding_quantity <= 0:
                                 result['message'] = 'Partial sell quantity rounds down to 0 shares'
                                 return result
@@ -1632,6 +1633,9 @@ class DomesticStockTrading:
             res = self._request(api_url, tr_id, params)
 
             if res.isOK():
+                header = getattr(res, "getHeader", lambda: None)()
+                if getattr(header, "tr_cont", "") in ("F", "M"):
+                    raise ValueError("Balance inquiry returned a partial page")
                 current_portfolio = []
                 output1 = res.getBody().output1  # Holdings list
                 output2 = res.getBody().output2[0]  # Account summary

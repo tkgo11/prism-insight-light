@@ -344,7 +344,10 @@ class OffHoursOrderQueue:
                     if not isinstance(item.execution_context, dict):
                         raise ValueError("Queued execution context must be an object")
                     context = dict(item.execution_context)
-                    context.setdefault("enqueued_at", item.created_at)
+                    created_at = datetime.fromisoformat(item.created_at)
+                    if created_at.tzinfo is None:
+                        raise ValueError("Queued signal is missing a timezone-aware enqueue time")
+                    context["enqueued_at"] = item.created_at
                     payload[QUEUE_CONTEXT_KEY] = context
                     outcome = executor(payload)
                 except Exception as exc:  # isolate poison queue items
