@@ -38,6 +38,7 @@ class StrategyExecution:
     market: str
     ticker: str = ""
     details: dict[str, Any] | None = None
+    order_no: str | None = None
 
 
 def strategy_name(payload: dict[str, Any] | None) -> str:
@@ -186,6 +187,7 @@ def execution_from_result(signal: SignalMessage, result: dict[str, Any], message
         market=signal.market,
         ticker=signal.ticker,
         details=details or None,
+        order_no=str(result.get("order_no") or "") or None,
     )
 
 
