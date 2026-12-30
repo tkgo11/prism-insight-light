@@ -90,3 +90,28 @@ def test_account_id_fallback_and_invalid_selector(monkeypatch, tmp_path):
 
 def test_lowercase_environment_assignment_masks_entire_value():
     assert "fragment" not in mask_text("api_secret=secret fragment", {})
+
+
+def test_account_amounts_are_visible_and_account_number_remains_masked(monkeypatch, tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text(
+        "default_mode: demo\naccounts:\n  - name: demo\n"
+        "    account: '12345678'\n    buy_amount_krw: 10000000\n"
+        "    buy_amount_usd: 10000000\n    buy_percent_krw: 25\n"
+        "    buy_percent_usd: 30\n"
+    )
+    monkeypatch.setattr(account_service, "CONFIG_PATH", path)
+
+    account = account_service.list_accounts()["accounts"][0]
+    assert account["buy_amount_krw"] == 10000000
+    assert account["buy_amount_usd"] == 10000000
+    assert account["buy_percent_krw"] == 25
+    assert account["buy_percent_usd"] == 30
+    assert "12345678" not in account["account_masked"]
+    assert "12********78" in account["account_masked"]
+
+    page = client().get("/trading")
+    assert page.status_code == 200
+    assert "KRW 10000000 · USD 10000000" in page.text
+    assert "12345678" not in page.text
+    assert "12********78" in page.text

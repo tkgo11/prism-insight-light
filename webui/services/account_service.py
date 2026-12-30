@@ -106,8 +106,6 @@ def _mask_account(account: str | None, product: str | None = None) -> str:
 
 
 def _safe_scalar(value: Any) -> Any:
-    if isinstance(value, int) and not isinstance(value, bool) and 10_000_000 <= value <= 9_999_999_999:
-        return mask_secret_value(value, keep=2)
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
     return str(value)

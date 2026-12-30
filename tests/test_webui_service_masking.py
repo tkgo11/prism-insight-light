@@ -121,7 +121,7 @@ def test_trade_masks_nested_result_and_exception(monkeypatch):
 
 def test_config_secrets_not_repeated_in_labels(monkeypatch, tmp_path):
     path = tmp_path / "shortsecret.yaml"
-    path.write_text("default_mode: demo\naccounts:\n  - account: '12345678'\n    app_secret: shortsecret\n    name: shortsecret\n    buy_amount_krw: 12345678\n")
+    path.write_text("default_mode: demo\naccounts:\n  - account: '12345678'\n    app_secret: shortsecret\n    name: shortsecret\n    buy_amount_krw: 10000000\n")
     monkeypatch.setattr(account_service, "CONFIG_PATH", path)
     result = account_service.list_accounts()
     assert "shortsecret" not in str(result)
