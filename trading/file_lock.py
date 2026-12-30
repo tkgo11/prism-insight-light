@@ -11,7 +11,11 @@ from typing import IO
 
 
 class FileLock:
-    """Hold an exclusive OS-backed lock for the lifetime of this context."""
+    """Hold an exclusive OS-backed lock for the lifetime of this context.
+
+    A zero timeout makes one attempt. A positive timeout bounds retries
+    after contention, and None waits indefinitely.
+    """
 
     def __init__(self, path: Path, *, timeout: float | None = None):
         self.path = Path(path)
@@ -21,11 +25,6 @@ class FileLock:
     def __enter__(self) -> "FileLock":
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.path.open("a+b")
-        if os.name == "nt":
-            handle.seek(0, os.SEEK_END)
-            if handle.tell() == 0:
-                handle.write(b"\0")
-                handle.flush()
         deadline = None if self.timeout is None else time.monotonic() + self.timeout
         while True:
             try:
@@ -36,10 +35,16 @@ class FileLock:
                 if not self._is_contention_error(exc):
                     handle.close()
                     raise
-                if deadline is not None and time.monotonic() >= deadline:
-                    handle.close()
-                    raise TimeoutError(f"timed out acquiring file lock: {self.path}")
-                time.sleep(0.05)
+                if deadline is None:
+                    time.sleep(0.05)
+                    continue
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    time.sleep(min(0.05, remaining))
+                    if time.monotonic() < deadline:
+                        continue
+                handle.close()
+                raise TimeoutError(f"timed out acquiring file lock: {self.path}")
 
     @staticmethod
     def _is_contention_error(exc: OSError) -> bool:
@@ -52,6 +57,7 @@ class FileLock:
         if os.name == "nt":
             import msvcrt
 
+            # The byte range may extend past EOF, including on an empty file.
             handle.seek(0)
             msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         else:
@@ -88,11 +94,12 @@ def fsync_parent_directory(path: Path) -> None:
 
     A file fsync before os.replace() protects the new bytes, but the rename
     itself may be lost across a sudden power failure without syncing the
-    containing directory. Propagate failures: a durable trading claim must
-    never be reported as committed if its metadata sync failed.
+    containing directory. On POSIX, errors opening or syncing that directory
+    propagate to the caller. A missing parent raises FileNotFoundError with
+    the directory path.
 
-    Windows does not expose the same directory-fsync interface; it retains
-    the existing atomic replace behavior without a POSIX durability claim.
+    On Windows this is a no-op because the POSIX directory-fsync interface
+    is unavailable.
     """
     if os.name == "nt":
         return
