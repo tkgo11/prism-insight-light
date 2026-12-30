@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 
-from fastapi import APIRouter, Depends, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from webui.routes.guards import (
     get_urlencoded_form,
@@ -88,13 +88,10 @@ async def update_config(request: Request):
             update_config_fields, fields, strategy or None
         )
         response_status = status.HTTP_200_OK
-    except (OSError, TypeError, ValueError) as exc:
-        config_result = {
-            "ok": False,
-            "path_label": None,
-            "error": f"Invalid configuration: {exc}",
-        }
-        response_status = status.HTTP_400_BAD_REQUEST
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail="Configuration update is not permitted") from exc
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid configuration: {exc}") from exc
     return templates.TemplateResponse(
         request,
         "readiness.html",

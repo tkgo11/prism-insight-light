@@ -39,11 +39,11 @@ def _preview_sources(selected: str, *, explicit_override: bool) -> Iterator[str]
 
 
 def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: int = 20, timeout: float = 10.0) -> dict[str, Any]:
+    from trading.schema import SignalValidationError
+    from trading.telegram_fetch import DEFAULT_TELEGRAM_CHANNEL_URL, TelegramFetchError, fetch_channel_posts, parse_signal_post
+
     selected_channel = channel or os.environ.get("TELEGRAM_SIGNAL_CHANNEL_URL", "").strip()
     try:
-        from trading.schema import SignalValidationError
-        from trading.telegram_fetch import DEFAULT_TELEGRAM_CHANNEL_URL, TelegramFetchError, fetch_channel_posts, parse_signal_post
-
         selected_channel = selected_channel or DEFAULT_TELEGRAM_CHANNEL_URL
         bounded_pages = max(1, min(int(pages), 5))
         bounded_posts = max(1, min(int(max_posts), 100))
@@ -90,5 +90,5 @@ def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: i
             "fallback_used": selected_channel != requested_channel,
             "attempted_channels": attempted_channels,
         }
-    except Exception as exc:  # noqa: BLE001 - safe UI diagnostic
+    except TelegramFetchError as exc:
         return {"ok": False, "channel": selected_channel or "default", "items": [], "error": mask_text(str(exc))}

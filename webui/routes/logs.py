@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
 from webui.services.log_service import get_known_log_paths, tail_log
@@ -13,6 +13,10 @@ LEVELS = ("ALL", "DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 
 def filtered_log(name: str, lines: int, q: str, level: str):
     log = tail_log(name, max_lines=lines)
+    if not log["ok"]:
+        if log["error"] == "Unknown log name":
+            raise HTTPException(status_code=404, detail="Unknown log name")
+        raise RuntimeError("Failed to read log")
     original = len(log["lines"])
     log["lines"] = [line for line in log["lines"] if q.casefold() in line.casefold()
                     and (level == "ALL" or re.search(r"\b" + level + r"\b", line, re.IGNORECASE))]

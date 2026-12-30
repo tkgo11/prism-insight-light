@@ -68,6 +68,12 @@ def test_preview_telegram_reports_unreadable_channel(monkeypatch):
         def raise_for_status(self):
             pass
 
+        def iter_content(self, chunk_size):
+            yield self.text.encode("utf-8")
+
+        def close(self):
+            pass
+
     monkeypatch.setattr(telegram_fetch.requests.Session, "get", lambda *args, **kwargs: LandingPage())
     result = preview_telegram()
 

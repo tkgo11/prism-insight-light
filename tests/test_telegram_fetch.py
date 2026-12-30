@@ -34,9 +34,16 @@ SAMPLE_HTML = '''
 class DummyResponse:
     def __init__(self, text: str):
         self.text = text
+        self.content = text.encode("utf-8")
 
     def raise_for_status(self):
         return None
+
+    def iter_content(self, chunk_size):
+        yield self.content
+
+    def close(self):
+        pass
 
 
 class DummySession:
@@ -44,7 +51,7 @@ class DummySession:
         self.text = text
         self.calls = []
 
-    def get(self, url, timeout=None, headers=None):
+    def get(self, url, timeout=None, headers=None, stream=False):
         self.calls.append({"url": url, "timeout": timeout, "headers": headers})
         return DummyResponse(self.text)
 
@@ -60,7 +67,7 @@ def test_fetch_channel_posts_rejects_pages_without_readable_posts(html):
 
 def test_fetch_channel_posts_keeps_posts_when_later_page_is_empty():
     class PagedSession(DummySession):
-        def get(self, url, timeout=None, headers=None):
+        def get(self, url, timeout=None, headers=None, stream=False):
             response = super().get(url, timeout=timeout, headers=headers)
             self.text = "<html>No older posts</html>"
             return response
@@ -74,7 +81,7 @@ def test_fetch_channel_posts_keeps_posts_when_later_page_is_empty():
 
 def test_fetch_channel_posts_paginates_backwards_and_keeps_latest_window():
     class HistorySession(DummySession):
-        def get(self, url, timeout=None, headers=None):
+        def get(self, url, timeout=None, headers=None, stream=False):
             self.calls.append(url)
             if "?before=103" in url:
                 return DummyResponse(SAMPLE_HTML)

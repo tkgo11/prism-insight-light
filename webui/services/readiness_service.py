@@ -25,21 +25,13 @@ def get_readiness_summary(*, run_live_check: bool = False) -> dict[str, Any]:
             "config": config,
         }
 
-    try:
-        from pubsub_readiness import check_pubsub_readiness
+    from pubsub_readiness import check_pubsub_readiness
 
-        result = check_pubsub_readiness()
-        return {
-            "status": result.status,
-            "exit_code": result.exit_code,
-            "message": mask_text(result.message, os.environ),
-            "diagnostics": [mask_text(item, os.environ) for item in result.diagnostics],
-            "config": config,
-        }
-    except Exception as exc:  # noqa: BLE001 - safe UI diagnostic
-        return {
-            "status": "indeterminate",
-            "message": mask_text(f"Readiness check unavailable: {exc}", os.environ),
-            "diagnostics": [],
-            "config": config,
-        }
+    result = check_pubsub_readiness()
+    return {
+        "status": result.status,
+        "exit_code": result.exit_code,
+        "message": mask_text(result.message, os.environ),
+        "diagnostics": [mask_text(item, os.environ) for item in result.diagnostics],
+        "config": config,
+    }
