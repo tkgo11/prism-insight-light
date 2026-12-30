@@ -68,6 +68,7 @@ _RESOLUTION_EVENTS = {
 }
 _UNIX_STREAM = (getattr(socket, "AF_UNIX", None), socket.SOCK_STREAM, 0)
 _in_asyncio_self_pipe = ContextVar("in_asyncio_self_pipe", default=False)
+_in_unix_socketpair = ContextVar("in_unix_socketpair", default=False)
 _socket_violations = pytest.StashKey[list[str]]()
 _active_socket_violations: list[str] | None = None
 
@@ -87,7 +88,7 @@ def _audit_socket_operation(event, args):
     if _active_socket_violations is None:
         return
     if event == "socket.__new__":
-        if _in_asyncio_self_pipe.get() and args[1:] == _UNIX_STREAM:
+        if args[1:] == _UNIX_STREAM and (_in_asyncio_self_pipe.get() or _in_unix_socketpair.get()):
             return
         _deny_socket_operation("socket creation", args[1:])
     elif event in _RESOLUTION_EVENTS:
@@ -121,11 +122,32 @@ def _install_offline_socket_guard(config):
             family=_UNIX_STREAM[0] or socket.AF_INET, kind=socket.SOCK_STREAM, proto=0, /
         ):
             pair = (family, kind, proto)
-            if not (_in_asyncio_self_pipe.get() and pair == _UNIX_STREAM):
+            # An anonymous AF_UNIX stream pair never reaches the network and is
+            # what multiprocessing.Pipe()/socket.socketpair() use to talk to a
+            # locally spawned worker.  IP socketpairs stay denied.
+            if pair != _UNIX_STREAM:
                 _deny_socket_operation("socketpair creation", pair)
             return socketpair(*pair)
 
         patch.setattr(_socket, "socketpair", guarded_socketpair)
+
+    if hasattr(socket, "socketpair"):
+        public_socketpair = socket.socketpair
+
+        def guarded_public_socketpair(family=None, type=socket.SOCK_STREAM, proto=0):
+            resolved_family = socket.AF_UNIX if family is None else family
+            pair = (resolved_family, type, proto)
+            if pair != _UNIX_STREAM:
+                _deny_socket_operation("socketpair creation", pair)
+            # socket.socketpair() wraps the raw pair in socket objects, which
+            # raises socket.__new__ events after _socket.socketpair returns.
+            token = _in_unix_socketpair.set(True)
+            try:
+                return public_socketpair(family, type, proto)
+            finally:
+                _in_unix_socketpair.reset(token)
+
+        patch.setattr(socket, "socketpair", guarded_public_socketpair)
 
 
 @pytest.fixture(autouse=True)
