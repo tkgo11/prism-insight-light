@@ -6,7 +6,7 @@ import os
 from collections.abc import Iterator
 from typing import Any
 
-from .masking import mask_text
+from .masking import mask_text, mask_dto
 
 
 def _preview_sources(selected: str, *, explicit_override: bool) -> Iterator[str]:
@@ -57,6 +57,11 @@ def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: i
             except TelegramFetchError as exc:
                 errors.append(str(exc))
                 continue
+            except ModuleNotFoundError as exc:
+                if exc.name != "telethon" or not isinstance(exc.__context__, TelegramFetchError):
+                    raise
+                errors.append(str(exc.__context__))
+                continue
             selected_channel = candidate
             break
         else:
@@ -73,7 +78,7 @@ def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: i
                 {
                     "message_id": post.message_id,
                     "source": post.url,
-                    "text": mask_text(post.text[:500]),
+                    "text": mask_text(post.text, os.environ)[:500],
                     "parsed": parsed is not None,
                     "signal": None if parsed is None else {
                         "signal_type": parsed.signal.signal_type,
@@ -84,11 +89,13 @@ def preview_telegram(channel: str | None = None, *, pages: int = 1, max_posts: i
                     },
                 }
             )
-        return {
+        return mask_dto({
             "ok": True, "channel": selected_channel, "items": items, "error": None,
             "requested_channel": requested_channel,
             "fallback_used": selected_channel != requested_channel,
             "attempted_channels": attempted_channels,
-        }
+        }, os.environ)
     except TelegramFetchError as exc:
-        return {"ok": False, "channel": selected_channel or "default", "items": [], "error": mask_text(str(exc))}
+        return {"ok": False, "channel": mask_text(selected_channel or "default", os.environ), "items": [], "error": mask_text(str(exc), os.environ)}
+    except Exception:  # noqa: BLE001 - route handles unexpected failures
+        raise RuntimeError("Telegram preview unavailable") from None

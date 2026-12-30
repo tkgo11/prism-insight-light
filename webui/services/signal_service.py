@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+
+from .masking import mask_dto, mask_text
 from dataclasses import asdict
 from typing import Any
 
@@ -16,7 +19,7 @@ def _signal_to_dto(signal) -> dict[str, Any]:
         payload.pop("sell_fraction", None)
     payload["is_trade"] = signal.is_trade
     payload["is_event"] = signal.is_event
-    return payload
+    return mask_dto(payload, os.environ)
 
 
 def parse_signal_input(payload: dict[str, Any] | str) -> dict[str, Any]:
@@ -32,7 +35,12 @@ def parse_signal_input(payload: dict[str, Any] | str) -> dict[str, Any]:
         signal = parse_signal_payload(parsed_payload)
         return {"ok": True, "signal": _signal_to_dto(signal), "error": None}
     except (json.JSONDecodeError, SignalValidationError, TypeError, ValueError) as exc:
-        return {"ok": False, "signal": None, "error": str(exc)}
+        message = mask_text(str(exc), os.environ)
+        if "Unsupported signal type" in message or "Unsupported market" in message:
+            message = "Unsupported signal type or market"
+        return {"ok": False, "signal": None, "error": message}
+    except Exception:  # noqa: BLE001 - safe UI boundary
+        return {"ok": False, "signal": None, "error": "Signal validation unavailable"}
 
 
 def parse_signal_text(text: str) -> dict[str, Any]:
@@ -48,5 +56,5 @@ def parse_signal_text(text: str) -> dict[str, Any]:
         if payload is None:
             return json_result
         return parse_signal_input(payload)
-    except (json.JSONDecodeError, ValueError, TypeError):
+    except Exception:  # noqa: BLE001 - safe UI boundary
         return json_result

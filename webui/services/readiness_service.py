@@ -27,9 +27,12 @@ def get_readiness_summary(*, run_live_check: bool = False) -> dict[str, Any]:
 
     from pubsub_readiness import check_pubsub_readiness
 
-    result = check_pubsub_readiness()
+    try:
+        result = check_pubsub_readiness()
+    except Exception:  # noqa: BLE001 - safe UI boundary
+        return {"status": "error", "exit_code": 1, "message": "Readiness check unavailable", "diagnostics": [], "config": config}
     return {
-        "status": result.status,
+        "status": mask_text(result.status, os.environ),
         "exit_code": result.exit_code,
         "message": mask_text(result.message, os.environ),
         "diagnostics": [mask_text(item, os.environ) for item in result.diagnostics],
