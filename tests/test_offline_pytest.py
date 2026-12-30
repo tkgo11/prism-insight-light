@@ -37,6 +37,10 @@ def test_offline_runner_fails_socket_attempts_in_individual_tests(tmp_path):
                 for endpoint in socketpair():
                     endpoint.close()
 
+            def test_inet_socketpair():
+                for endpoint in socket.socketpair(socket.AF_INET):
+                    endpoint.close()
+
             def test_resolution_in_worker():
                 with ThreadPoolExecutor() as pool:
                     pool.submit(getaddrinfo, "localhost", 80)
@@ -67,14 +71,19 @@ def test_offline_runner_fails_socket_attempts_in_individual_tests(tmp_path):
     )
     output = result.stdout + result.stderr
     assert result.returncode == pytest.ExitCode.TESTS_FAILED, output
-    assert "5 failed, 1 passed" in output, output
+    assert "4 failed, 3 passed" in output, output
     for name in (
         "inet_socket",
         "unix_socket",
-        "unix_socketpair",
-        "native_socketpair_alias",
+        "inet_socketpair",
         "resolution_in_worker",
     ):
         assert f"::test_{name}" in output, output
     for operation in ("socket creation", "socketpair creation", "socket.getaddrinfo"):
         assert f"PRISM_TESTS_OFFLINE=1 blocked {operation}" in output, output
+    assert (
+        "PRISM_TESTS_OFFLINE=1 blocked socketpair creation (<AddressFamily.AF_INET" in output
+    ), output
+    # Anonymous AF_UNIX stream pairs stay allowed: multiprocessing.Pipe() uses
+    # them to talk to locally spawned workers and they never reach the network.
+    assert "blocked socketpair creation (<AddressFamily.AF_UNIX" not in output, output
