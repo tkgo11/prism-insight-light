@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import tempfile
@@ -12,9 +11,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from .config_paths import runtime_file_path
+from .execution_ledger import execution_identity
 from .file_lock import FileLock, fsync_parent_directory
 from .market_hours import next_market_open
-from .schema import SignalMessage
+from .schema import SignalMessage, parse_signal_payload
 
 DEFAULT_QUEUE_PATH = Path("runtime") / "off_hours_queue.json"
 MAX_QUEUE_BYTES = 16 * 1024 * 1024
@@ -39,20 +39,18 @@ def _queue_identity(signal: dict[str, Any], execution_context: dict[str, Any]) -
     supplied = str(execution_context.get("queue_id") or "").strip()
     if supplied:
         return supplied
-    material = json.dumps(
+    scope = json.dumps(
         {
-            "signal": signal,
-            "accounts": execution_context.get("account_ids", []),
+            "accounts": sorted(execution_context.get("account_ids", [])),
             "multi_account": execution_context.get("multi_account"),
             "trading_mode": execution_context.get("trading_mode"),
             "account_scope": execution_context.get("account_scope"),
             "account_id": execution_context.get("account_id"),
         },
-        ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
-    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return execution_identity(signal, scope)
 
 
 class QueueCapacityError(RuntimeError):
@@ -85,7 +83,7 @@ class QueuedSignal:
 
 @dataclass(frozen=True, slots=True)
 class QueueExecutionResult:
-    """Describe whether a due item was processed, deferred, or quarantined."""
+    """Report a terminal outcome, or defer when submitted legs are durably fenced."""
 
     disposition: str
     message: str = ""
@@ -154,9 +152,16 @@ class OffHoursOrderQueue:
                     )
                 )
                 continue
-            items.append(
-                QueuedSignal(**{k: v for k, v in item.items() if k in known_fields})
-            )
+            record = {k: v for k, v in item.items() if k in known_fields}
+            if (
+                not {"signal", "execute_at", "created_at"} <= record.keys()
+                or record.get("status", "pending") not in ("pending", "in_progress", "completed", "failed")
+            ):
+                record.setdefault("signal", {})
+                record.setdefault("execute_at", "")
+                record.setdefault("created_at", "")
+                record.update(status="failed", failure_message="Malformed queue entry")
+            items.append(QueuedSignal(**record))
         return items
 
     def _save(
@@ -185,7 +190,7 @@ class OffHoursOrderQueue:
         pending_reserve = 0
         if reserve_failure_metadata:
             pending_reserve = (
-                sum(item.get("status", "pending") == "pending" for item in payload)
+                sum(item.get("status", "pending") in {"pending", "in_progress"} for item in payload)
                 * FAILURE_METADATA_RESERVE_BYTES
             )
         if len(rendered) + pending_reserve > MAX_QUEUE_BYTES:
@@ -217,20 +222,53 @@ class OffHoursOrderQueue:
             if temporary_path is not None and temporary_path.exists():
                 temporary_path.unlink()
 
+    @staticmethod
+    def _identities(item: QueuedSignal) -> set[str]:
+        context = item.execution_context
+        if not isinstance(context, dict):
+            return set()
+        identities = set()
+        for key in ("queue_id", "original_queue_id"):
+            stored_id = context.get(key)
+            if isinstance(stored_id, str) and stored_id:
+                identities.add(stored_id)
+        if item.signal and isinstance(item.signal, dict):
+            # Rows written before canonical identity was introduced used the
+            # entire raw delivery. Match them across transport-only changes.
+            scope = {key: value for key, value in context.items() if key != "queue_id"}
+            try:
+                identities.add(_queue_identity(item.signal, scope))
+            except (TypeError, ValueError):
+                pass  # The persisted scope is malformed.
+        return identities
+
+    def find(self, signal: SignalMessage, execution_context: dict[str, Any]) -> QueuedSignal | None:
+        """Find a durable queue entry for a redelivery headed to live dispatch."""
+        queue_id = _queue_identity(signal.raw, execution_context)
+        with FileLock(self.lock_path):
+            return self._find(self._load(), queue_id)
+
+    def _find(self, items: list[QueuedSignal], queue_id: str) -> QueuedSignal | None:
+        for item in items:
+            if queue_id in self._identities(item):
+                # The rename may be visible after its directory sync failed.
+                # Make it durable before acknowledging a delivery.
+                fsync_parent_directory(self.storage_path)
+                return item
+        return None
+
     def enqueue(
         self, signal: SignalMessage, execution_context: dict[str, Any] | None = None
     ) -> QueuedSignal:
         context = dict(execution_context or {})
+        context.setdefault("strategy", None)
         context["queue_id"] = _queue_identity(signal.raw, context)
-        queued_signal = QueuedSignal.from_signal(signal, context)
         with FileLock(self.lock_path):
             items = self._load()
-            for item in items:
-                if (
-                    item.status == "pending"
-                    and item.execution_context.get("queue_id") == context["queue_id"]
-                ):
-                    return item
+            existing = self._find(items, context["queue_id"])
+            if existing is not None:
+                return existing
+            queued_signal = QueuedSignal.from_signal(signal, context)
             items.append(queued_signal)
             self._save(items, reserve_failure_metadata=True)
         return queued_signal
@@ -246,8 +284,18 @@ class OffHoursOrderQueue:
             with FileLock(self.lock_path):
                 loaded_items = self._load()
                 due: list[QueuedSignal] = []
-                quarantined = False
+                changed = False
                 for index, item in enumerate(loaded_items):
+                    if item.status == "in_progress":
+                        # The drain lock proves there is no active owner. The
+                        # broker outcome is unknown, so never replay this claim.
+                        loaded_items[index] = replace(
+                            item, status="failed",
+                            failure_message="Interrupted submission; operator reconciliation required",
+                            failed_at=current.isoformat(),
+                        )
+                        changed = True
+                        continue
                     if item.status != "pending":
                         continue
                     try:
@@ -255,68 +303,85 @@ class OffHoursOrderQueue:
                     except (TypeError, ValueError):
                         execute_at = None
                     if execute_at is None or execute_at.tzinfo is None:
-                        # A malformed or timezone-less execute_at can never be
-                        # ordered against an aware "now". Quarantine it instead
-                        # of letting it stall every future drain.
                         loaded_items[index] = replace(
-                            item,
-                            status="failed",
+                            item, status="failed",
                             failure_message=_safe_failure_message(
                                 f"Malformed execute_at timestamp: {item.execute_at!r}"
                             ),
                             failed_at=current.isoformat(),
                         )
-                        quarantined = True
-                        continue
-                    if execute_at <= current:
+                        changed = True
+                    elif execute_at <= current:
                         due.append(item)
-                if quarantined:
+                if changed:
                     self._save(loaded_items)
 
             processed = 0
             for item in due:
+                identities = self._identities(item)
+                claim = replace(item, status="in_progress")
+                with FileLock(self.lock_path):
+                    items = self._load()
+                    index = items.index(item)
+                    if identities and any(
+                        other.status in {"completed", "failed"}
+                        and identities.intersection(self._identities(other))
+                        for other in items
+                    ):
+                        # Legacy files can contain multiple deliveries of the
+                        # same signal; a terminal record fences the duplicates.
+                        del items[index]
+                        self._save(items)
+                        continue
+                    items[index] = claim
+                    self._save(items)
+
                 try:
+                    if not isinstance(item.signal, dict):
+                        raise ValueError("Queued signal must be an object")
                     payload = dict(item.signal)
-                    # Always carry the enqueue timestamp so the drain-time
-                    # safety revalidation can expire queued signals even when
-                    # the stored payload carries no execution context.
-                    context = dict(item.execution_context or {})
+                    parse_signal_payload(payload)
+                    if not isinstance(item.execution_context, dict):
+                        raise ValueError("Queued execution context must be an object")
+                    context = dict(item.execution_context)
                     context.setdefault("enqueued_at", item.created_at)
                     payload[QUEUE_CONTEXT_KEY] = context
                     outcome = executor(payload)
-                except Exception as exc:  # noqa: BLE001 - isolate poison queue items
+                except Exception as exc:  # isolate poison queue items
                     outcome = QueueExecutionResult(
-                        "failed",
-                        f"{type(exc).__name__}: {str(exc)[:1024]}",
+                        "failed", f"{type(exc).__name__}: {str(exc)[:1024]}",
                     )
-                if outcome is False:
-                    continue
-                if isinstance(outcome, QueueExecutionResult):
-                    if outcome.disposition == "deferred":
-                        continue
-                    if outcome.disposition == "failed":
-                        with FileLock(self.lock_path):
-                            current_items = self._load()
-                            try:
-                                item_index = current_items.index(item)
-                            except ValueError:
-                                continue
-                            current_items[item_index] = replace(
-                                item,
-                                status="failed",
-                                failure_message=_safe_failure_message(outcome.message),
-                                failed_at=current.isoformat(),
-                            )
-                            self._save(current_items)
-                        continue
+
                 with FileLock(self.lock_path):
-                    current_items = self._load()
-                    try:
-                        current_items.remove(item)
-                    except ValueError:
-                        continue
-                    self._save(current_items)
-                processed += 1
+                    items = self._load()
+                    index = items.index(claim)
+                    if outcome is False or (
+                        isinstance(outcome, QueueExecutionResult) and outcome.disposition == "deferred"
+                    ):
+                        # Deferral asserts no order was submitted, or the
+                        # executor durably fenced every already-submitted leg.
+                        items[index] = item
+                    elif isinstance(outcome, QueueExecutionResult) and outcome.disposition == "failed":
+                        items[index] = replace(
+                            claim, status="failed",
+                            failure_message=_safe_failure_message(outcome.message),
+                            failed_at=current.isoformat(),
+                        )
+                    else:
+                        # Keep a compact receipt so a late enqueue retry stays
+                        # idempotent even after the original payload is gone.
+                        context = dict(item.execution_context)
+                        context.pop("queue_id", None)
+                        queue_id = _queue_identity(item.signal, context)
+                        supplied_id = item.execution_context.get("queue_id")
+                        receipt_context = {"queue_id": queue_id}
+                        if isinstance(supplied_id, str) and supplied_id != queue_id:
+                            receipt_context["original_queue_id"] = supplied_id
+                        items[index] = replace(
+                            claim, signal={}, execution_context=receipt_context, status="completed",
+                        )
+                        processed += 1
+                    self._save(items)
             return processed
 
     def pending_count(self) -> int:

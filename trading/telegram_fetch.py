@@ -13,9 +13,9 @@ from urllib.parse import urlparse
 
 import requests
 
-from .schema import SignalMessage, SignalValidationError, load_signal_json, parse_signal_payload
+from .schema import MAX_SIGNAL_BYTES, SignalMessage, SignalValidationError, load_signal_json, parse_signal_payload
+from .telegram_channels import DEFAULT_TELEGRAM_CHANNEL_URL
 
-DEFAULT_TELEGRAM_CHANNEL_URL = "https://t.me/prism_insight_global_en"
 _TELEGRAM_PREVIEW_BASE = "https://t.me/s/"
 _MESSAGE_BLOCK_RE = re.compile(
     r'<div class="tgme_widget_message_wrap[^>]*>(?P<body>.*?)</div>\s*</div>',
@@ -36,7 +36,22 @@ _HEADER_RE = re.compile(
     r"^[^A-Za-z\n]*?(?P<kind>NEW BUY|BUY|SELL|EVENT)\s*:\s*(?P<company>.+?)\((?P<ticker>[A-Z0-9._-]+)\)\s*$",
     re.IGNORECASE,
 )
-_NUMBER_RE = re.compile(r"[-+]?\d[\d,]*\.?\d*")
+_KOREAN_HEADER_RE = re.compile(
+    r"^[^\w\n]*(?P<kind>신규 매수|매수|매도)\s*[:|]\s*"
+    r"(?P<company>.+?)\s*\((?P<ticker>[A-Z0-9._-]+)\)\s*$",
+    re.IGNORECASE,
+)
+_KOREAN_FIELDS = {
+    "매수가": "buy price", "매도가": "sell price", "목표가": "target price",
+    "손절가": "stop loss", "매수 점수": "buy score", "수익률": "profit rate",
+    "수익률(전략 기준)": "profit rate", "매도이유": "sell reason", "매도 이유": "sell reason",
+}
+_KOREAN_FIELD_RE = re.compile(
+    r"^(?P<label>" + "|".join(re.escape(label) for label in _KOREAN_FIELDS)
+    + r")(?:\s*:\s*|\s+)(?P<value>.+)$"
+)
+_KOREAN_ALLOCATION_RE = re.compile(r"^분할 매수\s*:\s*1슬롯의\s*(\d+(?:\.\d+)?)\s*%로\s*시작(?:\s|\(|$)")
+_NUMBER_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 class TelegramFetchError(RuntimeError):
@@ -98,6 +113,29 @@ def fetch_channel_posts(
     session: requests.Session | None = None,
     timeout: float = 10.0,
 ) -> list[TelegramChannelPost]:
+    """Read public previews, falling back to a configured Telegram account."""
+    if limit <= 0:
+        return []
+    try:
+        return _fetch_public_channel_posts(
+            channel, limit=limit, pages=pages, session=session, timeout=timeout,
+        )
+    except TelegramFetchError:
+        from .telegram_history import authenticated_history_configured, fetch_authenticated_history
+
+        if not authenticated_history_configured():
+            raise
+        return fetch_authenticated_history(channel, limit=limit, timeout=timeout)
+
+
+def _fetch_public_channel_posts(
+    channel: str,
+    *,
+    limit: int,
+    pages: int,
+    session: requests.Session | None,
+    timeout: float,
+) -> list[TelegramChannelPost]:
     client = session or requests.Session()
     headers = {
         "User-Agent": (
@@ -117,27 +155,51 @@ def fetch_channel_posts(
                 request_url,
                 timeout=timeout,
                 headers=headers,
+                stream=True,
             )
             response.raise_for_status()
         except requests.RequestException as exc:
             raise TelegramFetchError(f"Failed to fetch Telegram channel preview: {request_url}") from exc
 
-        page_posts = extract_channel_posts(response.text, channel=handle)
+        try:
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=16384):
+                body.extend(chunk)
+                if len(body) > MAX_SIGNAL_BYTES:
+                    raise TelegramFetchError("Telegram preview exceeds size limit")
+            page_text = body.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise TelegramFetchError("Telegram preview must be valid UTF-8") from exc
+        except requests.RequestException as exc:
+            raise TelegramFetchError("Failed to read Telegram preview") from exc
+        finally:
+            response.close()
+        page_posts = extract_channel_posts(page_text, channel=handle)
         if not page_posts:
+            if not collected:
+                raise TelegramFetchError(
+                    "No readable public posts were returned by Telegram. "
+                    "The channel may still exist but not expose its history on the web. "
+                    "Configure authenticated history with python -m trading.telegram_login "
+                    "to read it through a Telegram account."
+                )
             break
 
         for post in page_posts:
             if post.message_id and post.message_id not in seen_ids:
                 seen_ids.add(post.message_id)
                 collected.append(post)
-                if len(collected) >= max(limit, 0):
-                    return collected[: max(limit, 0)]
-
-        before = page_posts[-1].message_id or None
-        if not before:
+        if len(collected) >= limit:
             break
 
-    return collected[: max(limit, 0)]
+        oldest_id = min((post.message_id for post in page_posts), key=int)
+        if before is not None and int(oldest_id) >= int(before):
+            break
+        before = oldest_id
+
+    # Telegram renders each page oldest first; pages themselves arrive newest first.
+    # Keep the latest bounded window, processed in chronological order.
+    return sorted(collected, key=lambda post: int(post.message_id))[-limit:]
 
 
 def extract_channel_posts(html: str, *, channel: str) -> list[TelegramChannelPost]:
@@ -159,6 +221,8 @@ def extract_channel_posts(html: str, *, channel: str) -> list[TelegramChannelPos
         published_at = date_match.group("datetime") if date_match else None
         post_ref = link_match.group("post") if link_match else ""
         message_id = post_ref.rsplit("/", 1)[-1] if post_ref else href.rstrip("/").rsplit("/", 1)[-1]
+        if not message_id.isascii() or not message_id.isdigit() or len(message_id) > 20:
+            continue
         url = href if href.startswith("http") else f"https://t.me{href}" if href else build_channel_preview_url(channel)
         posts.append(
             TelegramChannelPost(
@@ -182,13 +246,20 @@ def fetch_signal_messages(
 ) -> list[ParsedTelegramSignal]:
     max_limit = limit if limit is not None else max(20, max(1, pages) * 25)
     parsed: list[ParsedTelegramSignal] = []
+    seen_payloads: set[str] = set()
     for post in fetch_channel_posts(channel, limit=max_limit, pages=pages, session=session, timeout=timeout):
         try:
             signal = parse_signal_post(post)
         except SignalValidationError:
             continue
         if signal is not None:
-            parsed.append(signal)
+            # Post and publisher IDs are transport identities, not order content.
+            identity = {k: v for k, v in signal.payload.items()
+                        if k not in {"id", "signal_id", "event_id", "source", "published_at"}}
+            fingerprint = json.dumps(identity, sort_keys=True, ensure_ascii=True)
+            if fingerprint not in seen_payloads:
+                seen_payloads.add(fingerprint)
+                parsed.append(signal)
     return parsed
 
 
@@ -207,6 +278,11 @@ def parse_signal_post(post: TelegramChannelPost) -> ParsedTelegramSignal | None:
 
 
 def parse_signal_text(text: str) -> dict[str, Any] | None:
+    try:
+        if len(text) > MAX_SIGNAL_BYTES or len(text.encode("utf-8")) > MAX_SIGNAL_BYTES:
+            raise SignalValidationError("Signal text exceeds size limit")
+    except UnicodeEncodeError as exc:
+        raise SignalValidationError("Signal text must be valid Unicode") from exc
     normalized = text.strip()
     if not normalized:
         return None
@@ -250,7 +326,7 @@ def _parse_labeled_signal(text: str) -> dict[str, Any] | None:
 
     header = _HEADER_RE.match(lines[0])
     if not header:
-        return None
+        return _parse_korean_signal(lines)
 
     kind = header.group("kind").upper()
     company_name = header.group("company").strip()
@@ -271,6 +347,39 @@ def _parse_labeled_signal(text: str) -> dict[str, Any] | None:
         _apply_labeled_field(payload, label, value)
 
     return payload if payload.get("type") else None
+
+
+def _parse_korean_signal(lines: list[str]) -> dict[str, Any] | None:
+    header = _KOREAN_HEADER_RE.fullmatch(lines[0])
+    if not header:
+        return None
+    kind = header.group("kind")
+    ticker = header.group("ticker").upper()
+    payload: dict[str, Any] = {
+        "type": "SELL" if kind == "매도" else "BUY",
+        "ticker": ticker,
+        "company_name": header.group("company").strip(),
+        "market": _infer_market(ticker),
+    }
+    for index, line in enumerate(lines[1:], start=1):
+        clean = re.sub(r"^[^\w]+", "", line)
+        field = _KOREAN_FIELD_RE.fullmatch(clean)
+        if field:
+            _apply_labeled_field(payload, _KOREAN_FIELDS[field.group("label")], field.group("value"))
+        elif clean.startswith("분할 매수") and payload["type"] == "BUY":
+            allocation = _KOREAN_ALLOCATION_RE.match(clean)
+            if allocation is None or "position_fraction" in payload:
+                raise SignalValidationError("Unsupported or duplicate Korean position allocation")
+            fraction = Decimal(allocation.group(1)) / 100
+            if not 0 < fraction <= 1:
+                raise SignalValidationError("Korean position allocation must be within (0, 100] percent")
+            payload["position_fraction"] = float(fraction)
+        elif clean == "매수 근거":
+            payload["rationale"] = "\n".join(lines[index + 1:])
+            break
+    if kind == "신규 매수" and "position_fraction" not in payload:
+        raise SignalValidationError("Korean new buys require an explicit initial slot allocation")
+    return payload
 
 
 def _apply_labeled_field(payload: dict[str, Any], label: str, value: str) -> None:
@@ -301,7 +410,7 @@ def _apply_labeled_field(payload: dict[str, Any], label: str, value: str) -> Non
     elif label == "rationale":
         payload["rationale"] = value
     elif label == "profit rate":
-        payload["profit_rate"] = _parse_number(value)
+        payload["profit_rate"] = _parse_number(value, allow_percent=True)
     elif label == "sell reason":
         payload["sell_reason"] = value
     elif label == "event type":
@@ -312,18 +421,21 @@ def _apply_labeled_field(payload: dict[str, Any], label: str, value: str) -> Non
         payload["source"] = value
     elif label == "market":
         market = value.strip().upper()
-        if market in {"KR", "US"}:
-            payload["market"] = market
+        payload["market"] = market
 
 
 def _normalize_label(label: str) -> str:
     return re.sub(r"\s+", " ", label.strip().lower())
 
 
-def _parse_number(value: str) -> float | None:
-    match = _NUMBER_RE.search(value.replace("%", ""))
+def _parse_number(value: str, *, allow_percent: bool = False) -> float:
+    value = re.sub(r"^[⬇⬆️\s$]+", "", value)
+    match = _NUMBER_RE.match(value)
     if not match:
-        return None
+        raise SignalValidationError("Invalid labeled numeric value")
+    remainder = value[match.end():]
+    if remainder and (remainder[0] in ",.0123456789" or remainder[0] in "eE" or (remainder[0] == "%" and not allow_percent)):
+        raise SignalValidationError("Invalid labeled numeric value")
     return float(match.group(0).replace(",", ""))
 
 

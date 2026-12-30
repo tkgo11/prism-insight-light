@@ -4,7 +4,8 @@ import json
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
+from webui.errors import require_success
 from pydantic import BaseModel
 
 from trading.schema import SignalValidationError, load_signal_json
@@ -53,6 +54,7 @@ async def validate_signal_form(request: Request):
         }
     else:
         validation_result = parse_signal_text(payload)
+    require_success(validation_result)
     return templates.TemplateResponse(
         request,
         "signals.html",
@@ -71,8 +73,8 @@ async def validate_signal(request: Request, body: SignalRequest):
     try:
         load_signal_json((await request.body()).decode("utf-8"))
     except (SignalValidationError, json.JSONDecodeError) as exc:
-        return {"ok": False, "signal": None, "error": str(exc)}
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if isinstance(body.payload, str):
-        return parse_signal_text(body.payload)
-    return parse_signal_input(body.payload)
+        return require_success(parse_signal_text(body.payload))
+    return require_success(parse_signal_input(body.payload))

@@ -23,3 +23,10 @@ GCP Pub/Sub -> signal validation -> KIS Korean/US stock execution
 ```
 
 For setup, signal format, Docker usage, and verification commands, choose one of the language-specific guides above.
+
+## Pub/Sub readiness at startup
+
+`bash run.sh` runs one Pub/Sub consume-permission check with the runtime's Python interpreter and `.env` settings. Exported variables take precedence over `.env`. A successful check prints one `READY:` line. If the check fails or times out, the launcher prints its diagnosis in a warning block and starts the runtime so startup can proceed for stop-loss protection.
+
+- `PRISM_READINESS_TIMEOUT_SECONDS` sets the check's process timeout in seconds. The default is 20 seconds. Use a positive number, including a decimal if needed. Invalid values use the default.
+- `PRISM_STRICT_READINESS=1` makes the launcher exit non-zero before starting the runtime if readiness cannot be confirmed. Leave it at the default `0` for deployments that need to start during a Pub/Sub outage.

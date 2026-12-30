@@ -212,7 +212,7 @@ def test_telegram_api_fetch_error_is_safe(monkeypatch):
     c = client()
     assert c.get("/telegram/api").status_code == 405
     response = c.post("/telegram/api", headers=CSRF)
-    assert response.status_code == 200
+    assert response.status_code == 502
     assert "Traceback" not in response.text
 
 
@@ -230,8 +230,50 @@ def test_telegram_api_uses_preview_service_monkeypatch(monkeypatch):
     monkeypatch.setattr(telegram_service, "preview_telegram", fake_preview)
     c = client()
     response = c.post("/telegram/api", headers=CSRF)
-    assert response.status_code == 200
+    assert response.status_code == 502
     assert response.json()["error"] == "safe failure"
+
+
+def test_telegram_landing_page_is_unavailable_in_api_and_form(monkeypatch):
+    import trading.telegram_fetch as telegram_fetch
+
+    class LandingPage:
+        text = '<html><title>Telegram: View @channel</title></html>'
+
+        def raise_for_status(self):
+            pass
+
+        def iter_content(self, chunk_size):
+            yield self.text.encode("utf-8")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(telegram_fetch.requests.Session, "get", lambda *args, **kwargs: LandingPage())
+    c = client()
+    response = c.post("/telegram/api", headers=CSRF)
+    assert response.status_code == 502
+    assert "No readable public posts" in response.json()["error"]
+
+    response = c.post("/telegram/preview", data={"x_webui_csrf": "local-webui"})
+    assert response.status_code == 400
+    assert "No readable public posts" in response.text
+    assert ">Complete</span>" not in response.text
+
+
+def test_telegram_preview_lists_language_sources_and_identifies_backup(monkeypatch):
+    from webui.services import telegram_service
+    monkeypatch.setattr(telegram_service, "preview_telegram", lambda *args, **kwargs: {
+        "ok": True, "items": [], "error": None,
+        "channel": "https://t.me/prism_insight_global_en",
+        "requested_channel": "https://t.me/stock_ai_agent", "fallback_used": True,
+    })
+    response = client().post("/telegram/preview", data={"x_webui_csrf": "local-webui"})
+    assert response.status_code == 200
+    assert "Backup source: https://t.me/prism_insight_global_en" in response.text
+    assert "prism_insight_ja" in response.text
+    assert "prism_insight_zh" in response.text
+    assert "prism_insight_es" in response.text
 
 
 def test_trading_accounts_and_guard_apis_are_safe():
@@ -253,9 +295,8 @@ def test_manual_order_requires_csrf_and_live_unlock():
     form = {"action": "BUY", "ticker": "AAPL", "price": "190.5", "market": "auto"}
     assert c.post("/trading/order", data=form).status_code == 403
     response = c.post("/trading/order", data=form | {"x_webui_csrf": "local-webui"})
-    assert response.status_code == 200
+    assert response.status_code == 403
     assert "Live trading is disabled" in response.text
-    assert "AAPL" in response.text
 
 
 def test_configured_csrf_token_is_rendered_in_trading_and_system_forms():
@@ -535,7 +576,7 @@ def test_manual_order_is_rejected_after_shutdown_admission_closes(monkeypatch):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 403
     assert "shutdown is in progress" in response.text
 
 
@@ -642,7 +683,7 @@ def test_sell_all_requires_distinct_explicit_phrase(monkeypatch):
     )
 
     assert "SELL ALL POSITION" in blocked.text
-    assert "Order not sent" in blocked.text
+    assert blocked.status_code == 403
     assert "Order accepted" in accepted.text
 
 
@@ -843,7 +884,7 @@ def test_read_only_deployment_disables_and_rejects_config_editor(monkeypatch, tm
             "signal_strategy_split_count": "2",
         },
     )
-    assert response.status_code == 400
+    assert response.status_code == 403
     assert config_path.read_text(encoding="utf-8") == "default_mode: demo\n"
 
 
@@ -988,7 +1029,7 @@ def test_telegram_preview_form_rejects_oversized_channel_override(monkeypatch):
         },
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 400
     assert "must not exceed 256 characters" in response.text
     assert calls == []
 
@@ -1002,9 +1043,8 @@ def test_validation_api_rejects_duplicate_keys_in_raw_json_body():
         content=raw,
         headers={"content-type": "application/json", "X-WebUI-CSRF": "local-webui"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 400
     data = response.json()
-    assert data["ok"] is False
     assert "Duplicate" in data["error"]
 
 
@@ -1017,7 +1057,6 @@ def test_validation_api_rejects_rounded_integer_literal_in_raw_body():
         content=raw,
         headers={"content-type": "application/json", "X-WebUI-CSRF": "local-webui"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 400
     data = response.json()
-    assert data["ok"] is False
     assert "sell_denominator" in data["error"]

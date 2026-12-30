@@ -45,7 +45,7 @@ detect_python_path() {
     fi
 }
 
-PYTHON_PATH="${PYTHON_PATH:-$(detect_python_path)}"
+PYTHON_PATH="${PYTHON_PATH:-$(detect_python_path || true)}"
 
 log_info() {
     echo -e "${GREEN}[INFO]${NC} $1"
@@ -87,6 +87,10 @@ normalize_bool() {
 
 generate_path() {
     local paths=()
+    if [[ "$USER_HOME" == *$'\n'* || "$USER_HOME" == *$'\r'* ]]; then
+        log_error "HOME cannot contain a newline" >&2
+        return 1
+    fi
 
     if [ -d "$USER_HOME/.pyenv" ]; then
         paths+=("$USER_HOME/.pyenv/plugins/pyenv-virtualenv/shims")
@@ -150,7 +154,8 @@ validate_crontab_recovery_environment() {
 
 current_timezone() {
     if command -v timedatectl >/dev/null 2>&1; then
-        timedatectl show -p Timezone --value 2>/dev/null && return 0
+        local detected
+        detected="$(timedatectl show -p Timezone --value 2>/dev/null)" && [ -n "$detected" ] && { printf '%s\n' "$detected"; return 0; }
     fi
 
     if [ -f /etc/timezone ]; then
@@ -165,7 +170,7 @@ ensure_kst_timezone() {
     local tz
     tz="$(current_timezone | tr -d '\r')"
 
-    if [ "$tz" = "Asia/Seoul" ]; then
+    if [ "$tz" = "Asia/Seoul" ] || [ "$tz" = "KST" ]; then
         return 0
     fi
 
@@ -486,6 +491,8 @@ EOF
 }
 
 generate_managed_block() {
+    local cron_path
+    cron_path="$(generate_path)" || return 1
     local shutdown_command_quoted project_dir_quoted script_path_quoted
     local python_path_quoted log_dir_quoted pid_file_quoted auto_shutdown_quoted
     shutdown_command_quoted="$(shell_quote "$SHUTDOWN_COMMAND")"
@@ -502,19 +509,18 @@ $BEGIN_MARKER
 # NOTE: This schedule assumes system timezone is Asia/Seoul.
 # NOTE: subscriber.py loads .env at runtime, including optional Telegram fetch settings.
 SHELL=/bin/bash
-PATH=$(generate_path)
-PYTHONPATH=$project_dir_quoted
+PATH=$cron_path
 AUTO_SHUTDOWN=$auto_shutdown_quoted
 
 # KR market session
-0 9 * * 1-5 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start KR --non-interactive
-31 15 * * 1-5 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop KR --non-interactive
+0 9 * * 1-5 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start KR --non-interactive
+31 15 * * 1-5 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop KR --non-interactive
 
 # US market session
-30 22 * * 1-5 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start US --non-interactive
-30 23 * * 1-5 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start US --non-interactive
-1 5 * * 2-6 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop US --non-interactive
-1 6 * * 2-6 cd $project_dir_quoted && PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop US --non-interactive
+30 22 * * 1-5 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start US --non-interactive
+30 23 * * 1-5 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-start US --non-interactive
+1 5 * * 2-6 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop US --non-interactive
+1 6 * * 2-6 cd $project_dir_quoted && PYTHONPATH=$project_dir_quoted PROJECT_DIR=$project_dir_quoted PYTHON_PATH=$python_path_quoted LOG_DIR=$log_dir_quoted PID_FILE=$pid_file_quoted AUTO_SHUTDOWN=$auto_shutdown_quoted SHUTDOWN_COMMAND=$shutdown_command_quoted bash $script_path_quoted --cron-stop US --non-interactive
 $END_MARKER
 EOF
 }
@@ -565,7 +571,6 @@ install_crontab() {
 
     {
         cat "$temp_clean"
-        [ -s "$temp_clean" ] && echo
         generate_managed_block
     } > "$temp_current"
 

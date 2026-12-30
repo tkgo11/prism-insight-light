@@ -4,8 +4,10 @@ import asyncio
 
 from fastapi import APIRouter, Depends, Query, Request
 
+from webui.errors import require_success
 from webui.routes.guards import get_urlencoded_form, require_csrf_token
 from webui.services import telegram_service
+from trading.telegram_channels import TELEGRAM_LANGUAGE_CHANNELS
 
 router = APIRouter(prefix="/telegram")
 
@@ -25,6 +27,7 @@ def _page_context(
         "pages": pages,
         "max_posts": max_posts,
         "preview": preview,
+        "telegram_channels": TELEGRAM_LANGUAGE_CHANNELS,
     }
 
 
@@ -60,6 +63,7 @@ async def telegram_preview(request: Request):
             "items": [],
             "error": str(exc) or "Pages and post limit must be whole numbers within the displayed limits.",
         }
+    require_success(preview)
     return templates.TemplateResponse(
         request,
         "telegram.html",
@@ -81,4 +85,4 @@ def telegram_api(
 ):
     """Retain the machine-readable preview endpoint for automated callers."""
 
-    return telegram_service.preview_telegram(channel, pages=pages, max_posts=max_posts)
+    return require_success(telegram_service.preview_telegram(channel, pages=pages, max_posts=max_posts), status_code=502)

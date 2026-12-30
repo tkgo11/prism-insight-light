@@ -16,6 +16,10 @@ SELL_ALL_PHRASE = "SELL ALL POSITION"
 TradeDispatcher = None
 
 
+class InvalidOrder(ValueError):
+    """Invalid input detected before dispatch."""
+
+
 def live_trading_enabled(env: dict[str, str] | None = None) -> bool:
     source = env if env is not None else os.environ
     return str(source.get("WEBUI_ENABLE_LIVE_TRADING") or "").strip().lower() in {"1", "true", "yes", "on"}
@@ -64,7 +68,7 @@ async def dispatch_manual_order(
         )
         signal = parse_signal_payload(signal_payload)
     except (TypeError, ValueError) as exc:
-        raise ValueError(str(exc)) from exc
+        raise InvalidOrder(str(exc)) from exc
     if not force_dry_run and not live_trading_enabled():
         return {
             "ok": False,
@@ -125,11 +129,5 @@ async def dispatch_manual_order(
             "result": safe_result,
             "error": None if result.status in accepted_statuses else mask_text(result.message, os.environ),
         }
-    except Exception as exc:  # noqa: BLE001 - safe UI boundary
-        return {
-            "ok": False,
-            "blocked": False,
-            "signal": asdict(signal) | {"raw": None},
-            "result": None,
-            "error": mask_text(exc, os.environ),
-        }
+    except Exception:  # noqa: BLE001 - safe UI boundary
+        raise
