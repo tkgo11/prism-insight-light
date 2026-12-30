@@ -8,11 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from trading.config_paths import runtime_file_path
+from trading.off_hours_queue import MAX_QUEUE_BYTES
 
 from .masking import mask_text
 
 DEFAULT_QUEUE_PATH = Path("runtime") / "off_hours_queue.json"
-MAX_QUEUE_BYTES = 1024 * 1024
 MAX_DISPLAY_ITEMS = 500
 
 
@@ -44,6 +44,7 @@ def summarize_queue(path: Path | None = None) -> dict[str, Any]:
         data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, list):
             raise ValueError("Queue file must contain a list")
+        data = [item for item in data if not isinstance(item, dict) or item.get("status") != "completed"]
         items: list[dict[str, Any]] = []
         for item in data[:MAX_DISPLAY_ITEMS]:
             signal = item.get("signal", {}) if isinstance(item, dict) else {}

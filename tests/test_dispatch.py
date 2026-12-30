@@ -13,7 +13,7 @@ class DummyQueue:
 
     def enqueue(self, signal, execution_context=None):
         self.enqueued.append(signal)
-        return type("QueuedSignal", (), {"execute_at": "2030-01-01T00:00:00+00:00"})()
+        return type("QueuedSignal", (), {"execute_at": "2030-01-01T00:00:00+00:00", "status": "pending"})()
 
     def drain_due(self, executor):
         return 0
