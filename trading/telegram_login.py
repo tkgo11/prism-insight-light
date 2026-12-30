@@ -17,6 +17,13 @@ from .telegram_history import history_settings
 
 async def _login() -> None:
     api_id, api_hash, path = history_settings()
+    try:
+        await _login_with_settings(api_id, api_hash, path)
+    except Exception:
+        raise RuntimeError("Telegram login failed. Check account access and try again.") from None
+
+
+async def _login_with_settings(api_id: int, api_hash: str, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Keep runtime sessions in memory, avoiding shared SQLite writes from UI/poller.
     session = StringSession(path.read_text(encoding="utf-8").strip()) if path.is_file() else StringSession()
