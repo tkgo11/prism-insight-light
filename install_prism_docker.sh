@@ -667,8 +667,8 @@ recovery_uninstall_crontab() {
     local clean_file
 
     if ! command_exists "$CRONTAB_BIN"; then
-        log_warn "crontab 실행 파일이 없어 cron 제거를 건너뜁니다: $CRONTAB_BIN"
-        return 0
+        log_error "crontab 실행 파일을 찾을 수 없습니다: $CRONTAB_BIN"
+        return 1
     fi
     if ! "$CRONTAB_BIN" -l >/dev/null 2>&1; then
         log_info "제거할 crontab이 없습니다."
