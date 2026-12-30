@@ -105,3 +105,20 @@ def test_dispatch_exception_is_generic_and_logged(monkeypatch, caplog):
     assert "private dispatch detail" in caplog.text
     assert response.json()["correlation_id"] in caplog.text
     assert response.headers["cache-control"] == "no-store"
+
+
+def test_telegram_unexpected_failure_is_generic_and_logged(monkeypatch, caplog):
+    from trading import telegram_fetch
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("private telegram detail")
+
+    monkeypatch.setattr(telegram_fetch, "fetch_channel_posts", fail)
+    _, client = make_client()
+    with caplog.at_level(logging.ERROR, logger="webui.errors"):
+        response = client.post("/telegram/api", headers=CSRF, auth=(USERNAME, PASSWORD))
+    assert_error(response, 500)
+    assert response.json()["error"] == "Internal server error"
+    assert "private telegram detail" not in response.text
+    assert "private telegram detail" in caplog.text
+    assert response.json()["correlation_id"] in caplog.text

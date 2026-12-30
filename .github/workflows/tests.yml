@@ -43,8 +43,8 @@ jobs:
       - name: Verify pinned maintenance skill Git Submodule
         run: python scripts/check_autonomous_maintainer_dependency.py
 
-      - name: Run all tests
-        run: python -m pytest -q
+      - name: Run all tests offline
+        run: python scripts/run_offline_pytest.py -q
 
       - name: Build runtime image
         run: docker build --tag prism-insight-light:test .
