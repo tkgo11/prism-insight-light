@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any, Iterable, Protocol
 
 from .config_paths import runtime_file_path
+from .config_validation import numeric, boolean
 from .file_lock import FileLock
 from .market_hours import KST
 from .schema import SignalMessage
@@ -166,13 +167,30 @@ class SignalSafetyConfig:
     ) -> "SignalSafetyConfig":
         """Merge the ``signal_safety`` config section with env overrides."""
         source_env = os.environ if env is None else env
-        section = mapping if isinstance(mapping, dict) else {}
+        if mapping is not None and not isinstance(mapping, dict):
+            raise ValueError(f"signal_safety: {mapping!r}; allowed: mapping")
+        section = mapping if mapping is not None else {}
 
         def pick(env_name: str, yaml_key: str) -> Any:
-            raw = source_env.get(env_name)
-            if raw in (None, ""):
-                raw = section.get(yaml_key)
-            return raw
+            if env_name in source_env:
+                raw = source_env[env_name]
+                field = env_name
+            elif yaml_key in section:
+                raw = section[yaml_key]
+                field = f"signal_safety.{yaml_key}"
+            else:
+                return None
+            if yaml_key in {"enabled", "require_timestamp", "fresh_quote_enabled", "audit_enabled"}:
+                return boolean(raw, field)
+            if yaml_key == "audit_path":
+                if not isinstance(raw, (str, Path)) or not str(raw).strip():
+                    raise ValueError(f"{field}: {raw!r}; allowed: non-empty path")
+                return raw
+            maximum = 1 if yaml_key in {"buy_price_deviation", "sell_price_deviation"} else None
+            value = numeric(raw, field, minimum=10 if yaml_key == "audit_max_entries" else 0, maximum=maximum, exclusive=yaml_key != "audit_max_entries")
+            if yaml_key == "audit_max_entries" and not value.is_integer():
+                raise ValueError(f"{field}: {raw!r}; allowed: integer at least 10")
+            return value
 
         audit_path_raw = pick("SIGNAL_AUDIT_PATH", "audit_path")
         audit_path = None

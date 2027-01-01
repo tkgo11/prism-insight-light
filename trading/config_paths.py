@@ -21,8 +21,12 @@ DEFAULT_TELEGRAM_SEEN_POSTS_PATH = TRADING_DIR / "config" / "telegram_seen_posts
 
 def configured_kis_config_path(env: dict[str, str] | None = None) -> Path | None:
     source = os.environ if env is None else env
-    raw_path = str(source.get(KIS_CONFIG_PATH_ENV) or "").strip()
-    return Path(raw_path).expanduser() if raw_path else None
+    if KIS_CONFIG_PATH_ENV not in source:
+        return None
+    raw_path = source[KIS_CONFIG_PATH_ENV]
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{KIS_CONFIG_PATH_ENV}: {raw_path!r}; allowed: non-empty readable file path")
+    return Path(raw_path.strip()).expanduser()
 
 
 def writable_kis_config_path(env: dict[str, str] | None = None) -> Path:
@@ -46,8 +50,12 @@ def configured_runtime_dir(env: dict[str, str] | None = None) -> Path | None:
     """Return the optional runtime-state directory override, if configured."""
 
     source = os.environ if env is None else env
-    raw_path = str(source.get(RUNTIME_DIR_ENV) or "").strip()
-    return Path(raw_path).expanduser() if raw_path else None
+    if RUNTIME_DIR_ENV not in source:
+        return None
+    raw_path = source[RUNTIME_DIR_ENV]
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise ValueError(f"{RUNTIME_DIR_ENV}: {raw_path!r}; allowed: non-empty directory path")
+    return Path(raw_path.strip()).expanduser()
 
 
 def runtime_file_path(default: Path, *, env: dict[str, str] | None = None) -> Path:

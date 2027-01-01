@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..schema import SignalMessage
+from ..config_validation import numeric
 from ..signal_sizing import adjusted_sell_fraction
 from .balance_split import BalanceSplitExecution, BalanceSplitStrategy, BalanceSplitStrategyConfig
 from .common import (
@@ -45,8 +46,8 @@ def _score_bands(payload: dict[str, Any], key: str) -> dict[int, float]:
     for raw_score, raw_ratio in raw_bands.items():
         if isinstance(raw_score, bool):
             raise ValueError(f"signal_strategy.{key} score thresholds must be integers between 0 and 10")
-        score = float(raw_score)
-        ratio = float(raw_ratio)
+        score = numeric(raw_score, "signal_strategy.score_bands threshold")
+        ratio = numeric(raw_ratio, f"signal_strategy.{key} ratio", maximum=1, exclusive=True)
         if not math.isfinite(score) or not score.is_integer() or score < 0 or score > 10:
             raise ValueError(
                 f"signal_strategy.{key} score thresholds must be integers between 0 and 10"

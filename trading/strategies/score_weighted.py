@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from typing import Any
 from ..schema import SignalMessage
+from ..config_validation import numeric
 from ..signal_sizing import scaled_buy_amount
 from .common import StrategyExecution, execute_order, execution_from_result, integer_value, market_base_amount, positive_number, strategy_name
 
@@ -28,7 +29,7 @@ class ScoreWeightedStrategyConfig:
         for raw_score, raw_weight in bands.items():
             if isinstance(raw_score, bool):
                 raise ValueError("signal_strategy.score_bands keys must be integers")
-            score = float(raw_score)
+            score = numeric(raw_score, "signal_strategy.score_bands threshold", maximum=100)
             if (
                 not math.isfinite(score)
                 or not score.is_integer()
@@ -39,7 +40,7 @@ class ScoreWeightedStrategyConfig:
             normalized_score = int(score)
             if normalized_score in parsed:
                 raise ValueError("signal_strategy.score_bands contains duplicate normalized score threshold")
-            parsed[normalized_score] = float(raw_weight)
+            parsed[normalized_score] = numeric(raw_weight, "signal_strategy.score_bands weight")
         if not parsed or any(not math.isfinite(v) or v < 0 for v in parsed.values()):
             raise ValueError("signal_strategy.score_bands must contain non-negative weights")
         return cls(positive_number(payload, "base_amount_krw"), positive_number(payload, "base_amount_usd"), integer_value(payload, "min_score", 0, minimum=0, maximum=100), parsed)

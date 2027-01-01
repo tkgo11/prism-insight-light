@@ -1,0 +1,12 @@
+# Configuration validation inventory
+
+Before hardening, KIS YAML is independently read by `kis_auth`, `domestic`, `us`, `market_hours`, and `dispatch`. The following accepted inputs had missing type, finiteness, range, or failure checks (some had partial checks downstream):
+
+- Top level: `auto_trading`, `default_unit_amount`, `default_unit_amount_usd`, `default_unit_asset_percent`, `default_unit_asset_percent_usd`, `auto_exchange_usd_on_buy`, `auto_exchange_buffer_percent`, `max_auto_exchange_krw`, `auto_exchange_min_shortfall_usd`, and `multi_account_trading.enabled`.
+- Each account: `enabled`, `primary`, `buy_amount`, `buy_amount_krw`, `buy_amount_usd`, `buy_percent_krw`, `buy_percent_usd`, `buy_asset_percent_krw`, `buy_asset_percent_usd`, and the auto-exchange fields above.
+- `signal_strategy`: `split_count`, `window_minutes`, `risk_off_window_minutes`, `buy_size_multiplier`, `target_sell_percent`, `stop_loss_sell_percent`, `fallback_sell_percent`, `default_sell_percent`, `profit_bands`, `score_bands`, `buy_score_bands`, `sell_score_bands`, `missing_buy_score_ratio`, `missing_sell_score_ratio`, `base_amount_krw`, `base_amount_usd`, `risk_amount_krw`, `risk_amount_usd`, `max_position_amount_krw`, `max_position_amount_usd`, `min_score`, `min_reward_risk`, `buy_buffer_percent`, `sell_buffer_percent`, `us_price_decimals`, `kr_tick_rounding`, `trail_percent`, `sell_fraction`, `require_stop_loss`, `require_target_price`, `require_tracked_entry`, `fallback_to_signal_price`, `use_bracket_limit_price`, `use_stop_loss_price`, `runtime_path`, and `metadata_path`.
+- `stop_loss_watcher`: `enabled`, `poll_seconds`, `request_interval_seconds`, `holding_check_interval_seconds`, `storage_path`.
+- `signal_safety`: `enabled`, `require_timestamp`, `fresh_quote_enabled`, `audit_enabled`, `max_age_buy_seconds`, `max_age_sell_seconds`, `max_age_event_seconds`, `queued_max_age_seconds`, `max_future_skew_seconds`, `quote_cache_seconds`, `buy_price_deviation`, `sell_price_deviation`, `audit_max_entries`, `audit_path`, and corresponding environment overrides.
+- Path overrides: `PRISM_KIS_CONFIG_PATH`, `PRISM_RUNTIME_DIR`. Runtime state files are output paths and may legitimately be created later; the input configuration must already exist.
+
+Asset percentages and profit thresholds use percentage units; sell and allocation fractions use 0–1 units. `max_auto_exchange_krw: null` and an empty asset-percent string are documented opt-outs.
