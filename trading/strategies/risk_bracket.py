@@ -28,7 +28,9 @@ class RiskBracketStrategy:
         if self.config.require_target_price and signal.target_price is None: return StrategyExecution("rejected", "Risk bracket strategy requires target_price", signal.market, signal.ticker)
         risk_budget = market_base_amount(signal, krw=self.config.risk_amount_krw, usd=self.config.risk_amount_usd)
         entry_price = float(signal.price)
-        per_unit_risk = entry_price - float(signal.stop_loss or signal.price)
+        per_unit_risk = entry_price - float(signal.stop_loss if signal.stop_loss is not None else signal.price)
+        if risk_budget > 0 and signal.stop_loss is not None and per_unit_risk <= 0:
+            return StrategyExecution("rejected", "Risk bracket stop_loss must be below entry price", signal.market, signal.ticker)
         usable_risk = risk_budget > 0 and per_unit_risk > 0
         units_notional = 0.0
         if usable_risk:
