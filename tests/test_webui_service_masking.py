@@ -65,14 +65,16 @@ def test_signal_and_dry_run_mask_fields_and_errors(monkeypatch):
 
 def test_log_masks_whole_key_and_handles_read_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("APP_SECRET", SECRET)
-    path = tmp_path / f"{SECRET}.log"
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(log_service, "_APP_ROOT", tmp_path)
+    path = tmp_path / "logs" / f"{SECRET}.log"
     path.write_text(f"{HOSTILE}\n-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n")
-    monkeypatch.setitem(log_service._ALLOWED_LOGS, "test", path)
+    monkeypatch.setitem(log_service._ALLOWED_LOGS, "test", log_service.Path("logs") / path.name)
     result = log_service.tail_log("test")
     assert_safe(result)
     assert "abc" not in str(result)
     assert_safe(log_service.tail_log(HOSTILE))
-    monkeypatch.setattr(type(path), "open", lambda *a, **k: (_ for _ in ()).throw(OSError(HOSTILE)))
+    monkeypatch.setattr(log_service, "_open_log", lambda *a, **k: (_ for _ in ()).throw(OSError(HOSTILE)))
     assert_safe(log_service.tail_log("test"))
     assert not log_service.tail_log("test")["ok"]
 
@@ -132,9 +134,20 @@ def test_oversized_and_unreadable_files(monkeypatch, tmp_path):
     path = tmp_path / "queue.json"
     path.write_bytes(b" " * (queue_service.MAX_QUEUE_BYTES + 1))
     assert not queue_service.summarize_queue(path)["ok"]
-    monkeypatch.setattr(type(path), "open", lambda *a, **k: (_ for _ in ()).throw(PermissionError(HOSTILE)))
-    assert_safe(queue_service.summarize_queue(path))
-    assert_safe(activity_service.summarize_activity(path))
+    opened = []
+
+    def deny_open(self, *args, **kwargs):
+        opened.append(self)
+        raise PermissionError(HOSTILE)
+
+    monkeypatch.setattr(type(path), "open", deny_open)
+    queue_result = queue_service.summarize_queue(path)
+    activity_result = activity_service.summarize_activity(path)
+    assert opened == [path, path]
+    assert not queue_result["ok"] and queue_result["error"]
+    assert not activity_result["ok"] and activity_result["error"]
+    assert_safe(queue_result)
+    assert_safe(activity_result)
 
 
 def test_multiline_yaml_secret():
