@@ -392,6 +392,102 @@ def test_kst_daily_file_handler_rolls_over_on_kst_date(tmp_path):
         assert log_path.stat().st_mode & 0o777 == 0o600
 
 
+
+def test_kst_rollover_preserves_existing_archives_and_permissions(tmp_path):
+    log_path = tmp_path / "subscriber.log"
+    archive = tmp_path / "subscriber_2026-06-16.log"
+    archive.write_text("historical\n", encoding="utf-8")
+    (tmp_path / "subscriber_2026-06-16.1.log").write_text("earlier\n", encoding="utf-8")
+    if os.name != "nt":
+        archive.chmod(0o640)
+    handler = subscriber._KSTDailyFileHandler(log_path)
+    handler.current_date = datetime.date(2026, 6, 16)
+    try:
+        handler.stream.write("current\n")
+        handler.doRollover(datetime.date(2026, 6, 17))
+        handler.stream.write("active\n")
+    finally:
+        handler.close()
+
+    assert archive.read_text(encoding="utf-8") == "historical\n"
+    assert (tmp_path / "subscriber_2026-06-16.1.log").read_text(encoding="utf-8") == "earlier\n"
+    rotated = tmp_path / "subscriber_2026-06-16.2.log"
+    assert rotated.read_text(encoding="utf-8") == "current\n"
+    assert log_path.read_text(encoding="utf-8") == "active\n"
+    if os.name != "nt":
+        assert archive.stat().st_mode & 0o777 == 0o640
+        assert rotated.stat().st_mode & 0o777 == 0o600
+        assert log_path.stat().st_mode & 0o777 == 0o600
+
+
+
+def test_kst_rollover_link_failure_keeps_active_log_writable(tmp_path, monkeypatch):
+    log_path = tmp_path / "subscriber.log"
+    handler = subscriber._KSTDailyFileHandler(log_path)
+    handler.current_date = datetime.date(2026, 6, 16)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    reported = []
+
+    def fail_link(*args):
+        raise OSError("hard links unavailable")
+
+    monkeypatch.setattr(subscriber.os, "link", fail_link)
+    monkeypatch.setattr(handler, "handleError", lambda record: reported.append(record.msg))
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "after failure", (), None)
+    record.created = subscriber.KST.localize(datetime.datetime(2026, 6, 17)).timestamp()
+    try:
+        handler.stream.write("before failure\n")
+        with pytest.raises(OSError, match="hard links unavailable"):
+            handler.doRollover(datetime.date(2026, 6, 17))
+        assert handler.current_date == datetime.date(2026, 6, 16)
+        assert handler.stream is not None and not handler.stream.closed
+        handler.emit(record)
+    finally:
+        handler.close()
+
+    assert reported == ["after failure"]
+    assert log_path.read_text(encoding="utf-8") == "before failure\nafter failure\n"
+    assert not (tmp_path / "subscriber_2026-06-16.log").exists()
+    if os.name != "nt":
+        assert log_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_kst_consecutive_rollovers_keep_each_day(tmp_path):
+    log_path = tmp_path / "subscriber.log"
+    handler = subscriber._KSTDailyFileHandler(log_path)
+    handler.current_date = datetime.date(2026, 6, 16)
+    try:
+        for day, message in [(17, "first"), (18, "second")]:
+            handler.stream.write(message + "\n")
+            handler.doRollover(datetime.date(2026, 6, day))
+        handler.stream.write("third\n")
+    finally:
+        handler.close()
+    assert (tmp_path / "subscriber_2026-06-16.log").read_text() == "first\n"
+    assert (tmp_path / "subscriber_2026-06-17.log").read_text() == "second\n"
+    assert log_path.read_text() == "third\n"
+
+
+def test_kst_rollover_after_restart_preserves_existing_archive(tmp_path):
+    log_path = tmp_path / "subscriber.log"
+    archive = tmp_path / "subscriber_2026-06-16.log"
+    archive.write_text("old archive\n", encoding="utf-8")
+    log_path.write_text("before restart\n", encoding="utf-8")
+    timestamp = subscriber.KST.localize(datetime.datetime(2026, 6, 16, 23, 59)).timestamp()
+    os.utime(log_path, (timestamp, timestamp))
+    handler = subscriber._KSTDailyFileHandler(log_path)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "after restart", (), None)
+    record.created = subscriber.KST.localize(datetime.datetime(2026, 6, 17)).timestamp()
+    try:
+        handler.emit(record)
+    finally:
+        handler.close()
+    assert archive.read_text(encoding="utf-8") == "old archive\n"
+    assert (tmp_path / "subscriber_2026-06-16.1.log").read_text(encoding="utf-8") == "before restart\n"
+    assert log_path.read_text(encoding="utf-8") == "after restart\n"
+
+
 def test_main_cancels_streaming_pull_on_sigint(monkeypatch):
     import sys
     import types
