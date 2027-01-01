@@ -134,9 +134,20 @@ def test_oversized_and_unreadable_files(monkeypatch, tmp_path):
     path = tmp_path / "queue.json"
     path.write_bytes(b" " * (queue_service.MAX_QUEUE_BYTES + 1))
     assert not queue_service.summarize_queue(path)["ok"]
-    monkeypatch.setattr(log_service, "_open_log", lambda *a, **k: (_ for _ in ()).throw(PermissionError(HOSTILE)))
-    assert_safe(queue_service.summarize_queue(path))
-    assert_safe(activity_service.summarize_activity(path))
+    opened = []
+
+    def deny_open(self, *args, **kwargs):
+        opened.append(self)
+        raise PermissionError(HOSTILE)
+
+    monkeypatch.setattr(type(path), "open", deny_open)
+    queue_result = queue_service.summarize_queue(path)
+    activity_result = activity_service.summarize_activity(path)
+    assert opened == [path, path]
+    assert not queue_result["ok"] and queue_result["error"]
+    assert not activity_result["ok"] and activity_result["error"]
+    assert_safe(queue_result)
+    assert_safe(activity_result)
 
 
 def test_multiline_yaml_secret():
