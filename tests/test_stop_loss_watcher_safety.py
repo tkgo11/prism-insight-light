@@ -73,7 +73,7 @@ def test_reregistration_preserves_fired_stop_across_restart(build_watcher):
     assert dispatch.await_count == 1
 
 
-def test_crash_after_send_preserves_claim_and_blocks_restart(build_watcher, caplog):
+def test_crash_after_send_preserves_claim_and_blocks_retrigger(build_watcher, caplog):
     watcher, dispatch, _ = build_watcher()
 
     class SimulatedPowerLoss(BaseException):
@@ -89,7 +89,7 @@ def test_crash_after_send_preserves_claim_and_blocks_restart(build_watcher, capl
     assert replacement._stop_event.wait(0) is False
     replacement.check_stop_loss_once()
     new_dispatch.assert_not_called()
-    assert replacement._stop_event.is_set()
+    assert not replacement._stop_event.is_set()
     assert "reconciliation" in caplog.text.lower()
     record = replacement.tracker.get_position("KR", "005930")
     execution = record["execution"]
@@ -161,7 +161,7 @@ def test_result_write_failure_keeps_presend_claim(build_watcher, monkeypatch):
     dispatch.assert_awaited_once()
     restarted, next_dispatch, _ = build_watcher()
     assert restarted.check_stop_loss_once() == []
-    assert restarted._stop_event.is_set()
+    assert not restarted._stop_event.is_set()
     next_dispatch.assert_not_called()
 
 
@@ -203,7 +203,7 @@ def test_missing_ledger_cannot_be_silently_recreated(build_watcher, caplog):
     dispatch.assert_not_called()
 
 
-def test_partial_execution_stops_before_market_hours_or_dispatch(build_watcher, monkeypatch, caplog):
+def test_partial_execution_is_skipped_before_market_hours_or_dispatch(build_watcher, monkeypatch, caplog):
     watcher, dispatch, trader = build_watcher()
     path = watcher.tracker.path
     data = json.loads(path.read_text())
@@ -211,7 +211,7 @@ def test_partial_execution_stops_before_market_hours_or_dispatch(build_watcher, 
     path.write_text(json.dumps(data))
     monkeypatch.setattr("trading.stop_loss_watcher.is_market_open", lambda market: False)
     assert watcher.check_stop_loss_once() == []
-    assert watcher._stop_event.is_set()
+    assert not watcher._stop_event.is_set()
     assert "unresolved execution state" in caplog.text
     trader.get_current_price.assert_not_called()
     dispatch.assert_not_called()

@@ -723,11 +723,11 @@ class StopLossWatcher:
         for pos in positions:
             status = _execution_status(pos)
             if status in ("pending", "unknown") or (status == "unverified" and "execution" in pos):
-                self._stop_with_error(
+                logger.critical(
                     "%s %s has unresolved execution state (%s); broker reconciliation required",
                     pos["market"], pos["ticker"], status,
                 )
-                return results
+                continue
             if status == "unverified":
                 logger.critical(
                     "%s %s legacy stop has no execution history; broker reconciliation required",
