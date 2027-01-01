@@ -59,14 +59,24 @@ class StopLossQuoteSource:
             )
 
         for exchange in exchange_probe_order(ticker):
-            quote = self._read(
-                "overseas-price", "HHDFS76950200",
-                {
-                    "AUTH": "", "EXCD": PRICE_EXCHANGE_CODES[exchange], "SYMB": ticker.upper(),
-                    "NMIN": "1", "PINC": "0", "NEXT": "", "NREC": "1", "FILL": "", "KEYB": "",
-                },
-                "kymd", "khms", "last", "evol",
-            )
+            try:
+                quote = self._read(
+                    "overseas-price", "HHDFS76950200",
+                    {
+                        "AUTH": "", "EXCD": PRICE_EXCHANGE_CODES[exchange], "SYMB": ticker.upper(),
+                        "NMIN": "1", "PINC": "0", "NEXT": "", "NREC": "1", "FILL": "", "KEYB": "",
+                    },
+                    "kymd", "khms", "last", "evol",
+                )
+                if quote is not None:
+                    price = quote["current_price"]
+                    if isinstance(price, bool):
+                        continue
+                    price = float(price)
+                    if not math.isfinite(price) or price <= 0:
+                        continue
+            except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
+                continue
             if quote is not None:
                 cache_exchange_code(ticker, exchange)
                 return quote
