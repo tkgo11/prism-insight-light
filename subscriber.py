@@ -287,36 +287,41 @@ class _KSTDailyFileHandler(logging.handlers.BaseRotatingHandler):
             self.stream.close()
             self.stream = None
 
-        log_path = Path(self.baseFilename)
-        rotated_stem = f"{log_path.stem}_{self.current_date.isoformat()}"
-        if log_path.exists():
-            # Linking reserves the destination atomically without replacing an
-            # existing archive, including one created by another process.
-            suffix = 0
-            while True:
-                collision_suffix = f".{suffix}" if suffix else ""
-                rotated_path = log_path.with_name(
-                    f"{rotated_stem}{collision_suffix}{log_path.suffix}"
-                )
-                try:
-                    os.link(log_path, rotated_path)
-                    break
-                except FileExistsError:
-                    suffix += 1
-            os.unlink(log_path)
-            if os.name != "nt":
-                os.chmod(rotated_path, 0o600)
+        try:
+            log_path = Path(self.baseFilename)
+            rotated_stem = f"{log_path.stem}_{self.current_date.isoformat()}"
+            if log_path.exists():
+                # Reserve the destination without replacing an existing archive.
+                suffix = 0
+                while True:
+                    collision_suffix = f".{suffix}" if suffix else ""
+                    rotated_path = log_path.with_name(
+                        f"{rotated_stem}{collision_suffix}{log_path.suffix}"
+                    )
+                    try:
+                        os.link(log_path, rotated_path)
+                        break
+                    except FileExistsError:
+                        suffix += 1
+                os.unlink(log_path)
+                if os.name != "nt":
+                    os.chmod(rotated_path, 0o600)
 
-        self.current_date = new_date or datetime.datetime.now(tz=KST).date()
-        if not self.delay:
-            self.stream = self._open()
-            if os.name != "nt":
-                os.chmod(self.baseFilename, 0o600)
+            self.current_date = new_date or datetime.datetime.now(tz=KST).date()
+        finally:
+            if not self.delay:
+                self.stream = self._open()
+                if os.name != "nt":
+                    os.chmod(self.baseFilename, 0o600)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
             if self.shouldRollover(record):
-                self.doRollover(self._date_from_timestamp(record.created))
+                try:
+                    self.doRollover(self._date_from_timestamp(record.created))
+                except Exception:
+                    # Report the failure, but retain this record in the active log.
+                    self.handleError(record)
             logging.FileHandler.emit(self, record)
         except Exception:
             self.handleError(record)

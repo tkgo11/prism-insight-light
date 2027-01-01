@@ -420,6 +420,38 @@ def test_kst_rollover_preserves_existing_archives_and_permissions(tmp_path):
         assert log_path.stat().st_mode & 0o777 == 0o600
 
 
+
+def test_kst_rollover_link_failure_keeps_active_log_writable(tmp_path, monkeypatch):
+    log_path = tmp_path / "subscriber.log"
+    handler = subscriber._KSTDailyFileHandler(log_path)
+    handler.current_date = datetime.date(2026, 6, 16)
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    reported = []
+
+    def fail_link(*args):
+        raise OSError("hard links unavailable")
+
+    monkeypatch.setattr(subscriber.os, "link", fail_link)
+    monkeypatch.setattr(handler, "handleError", lambda record: reported.append(record.msg))
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "after failure", (), None)
+    record.created = subscriber.KST.localize(datetime.datetime(2026, 6, 17)).timestamp()
+    try:
+        handler.stream.write("before failure\n")
+        with pytest.raises(OSError, match="hard links unavailable"):
+            handler.doRollover(datetime.date(2026, 6, 17))
+        assert handler.current_date == datetime.date(2026, 6, 16)
+        assert handler.stream is not None and not handler.stream.closed
+        handler.emit(record)
+    finally:
+        handler.close()
+
+    assert reported == ["after failure"]
+    assert log_path.read_text(encoding="utf-8") == "before failure\nafter failure\n"
+    assert not (tmp_path / "subscriber_2026-06-16.log").exists()
+    if os.name != "nt":
+        assert log_path.stat().st_mode & 0o777 == 0o600
+
+
 def test_kst_consecutive_rollovers_keep_each_day(tmp_path):
     log_path = tmp_path / "subscriber.log"
     handler = subscriber._KSTDailyFileHandler(log_path)
