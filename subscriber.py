@@ -288,15 +288,24 @@ class _KSTDailyFileHandler(logging.handlers.BaseRotatingHandler):
             self.stream = None
 
         log_path = Path(self.baseFilename)
-        rotated_name = str(
-            log_path.with_name(f"{log_path.stem}_{self.current_date.isoformat()}{log_path.suffix}")
-        )
-        if os.path.exists(self.baseFilename):
-            if os.path.exists(rotated_name):
-                os.remove(rotated_name)
-            self.rotate(self.baseFilename, rotated_name)
+        rotated_stem = f"{log_path.stem}_{self.current_date.isoformat()}"
+        if log_path.exists():
+            # Linking reserves the destination atomically without replacing an
+            # existing archive, including one created by another process.
+            suffix = 0
+            while True:
+                collision_suffix = f".{suffix}" if suffix else ""
+                rotated_path = log_path.with_name(
+                    f"{rotated_stem}{collision_suffix}{log_path.suffix}"
+                )
+                try:
+                    os.link(log_path, rotated_path)
+                    break
+                except FileExistsError:
+                    suffix += 1
+            os.unlink(log_path)
             if os.name != "nt":
-                os.chmod(rotated_name, 0o600)
+                os.chmod(rotated_path, 0o600)
 
         self.current_date = new_date or datetime.datetime.now(tz=KST).date()
         if not self.delay:
