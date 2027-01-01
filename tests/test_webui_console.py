@@ -88,9 +88,11 @@ def test_queue_invalid_nested_signal_preserves_other_rows(tmp_path, monkeypatch)
 
 
 def test_log_filter_download_is_bounded_and_masked(monkeypatch, tmp_path):
-    path = tmp_path / "subscriber.log"
+    (tmp_path / "logs").mkdir()
+    monkeypatch.setattr(log_service, "_APP_ROOT", tmp_path)
+    path = tmp_path / "logs/subscriber.log"
     path.write_text("INFO AAPL ready\nERROR AAPL account=12345678\nERROR MSFT failed\nKIS_APP_SECRET=hidden-value\n")
-    monkeypatch.setattr(log_service, "_ALLOWED_LOGS", {"subscriber": path})
+    monkeypatch.setattr(log_service, "_ALLOWED_LOGS", {"subscriber": log_service.Path("logs/subscriber.log")})
     c = client()
     result = c.get("/logs/api", params={"level": "ERROR", "q": "aapl"}).json()
     assert result["scanned_count"] == 4 and result["matched_count"] == 1
