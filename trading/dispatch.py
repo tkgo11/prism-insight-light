@@ -79,7 +79,7 @@ class PreSubmissionError(RuntimeError):
     """A dispatch step failed before this execution could reach the broker."""
 
 
-class BrokerWorkflowBusyError(TimeoutError):
+class BrokerWorkflowBusyError(PreSubmissionError, TimeoutError):
     """Raised when the broker serialization lock stays busy past the deadline."""
 
 
@@ -374,14 +374,14 @@ class MultiAccountTradeDispatcher:
                 )
             return self._aggregate(signal, results)
 
-        context = {
-            "version": 3,
-            "multi_account": True,
-            "trading_mode": self.dispatcher.trading_mode,
-            "account_ids": [_account_id(account["account_key"]) for account in accounts],
-            "strategy": self.dispatcher._queue_strategy_name(signal),
-        }
         try:
+            context = {
+                "version": 3,
+                "multi_account": True,
+                "trading_mode": self.dispatcher.trading_mode,
+                "account_ids": [_account_id(account["account_key"]) for account in accounts],
+                "strategy": self.dispatcher._queue_strategy_name(signal),
+            }
             market_open = is_market_open(signal.market)
             can_submit_off_hours = (
                 self.dispatcher.trading_mode == "real"
@@ -428,12 +428,12 @@ class MultiAccountTradeDispatcher:
         completed: list[AccountDispatchResult] = []
         try:
             for account in accounts:
-                account_id = _account_id(account["account_key"])
-                if queued_context is not None:
-                    identity, aliases = execution_identities(signal.raw, account["account_key"])
-                else:
-                    identity, aliases = self.dispatcher._execution_claim(signal, account["account_key"])
                 try:
+                    account_id = _account_id(account["account_key"])
+                    if queued_context is not None:
+                        identity, aliases = execution_identities(signal.raw, account["account_key"])
+                    else:
+                        identity, aliases = self.dispatcher._execution_claim(signal, account["account_key"])
                     claimed, previous_status = await asyncio.to_thread(
                         self.ledger.claim, identity, aliases=aliases
                     )
@@ -695,7 +695,10 @@ class TradeDispatcher:
         account: dict[str, Any] | None = None,
         queued_context: dict[str, Any] | None = None,
     ) -> DispatchResult:
-        event_strategy = self._resolve_event_strategy(signal)
+        try:
+            event_strategy = self._resolve_event_strategy(signal)
+        except Exception as exc:
+            raise PreSubmissionError("Event strategy resolution failed") from exc
         if signal.is_event:
             if event_strategy is not None:
                 # Strategies perform blocking broker/file I/O internally; run
@@ -712,15 +715,16 @@ class TradeDispatcher:
             logger.info("Ignoring EVENT signal for %s(%s)", signal.company_name, signal.ticker)
             return DispatchResult("acknowledged", "Event signal acknowledged", signal.signal_type, signal.market)
 
-        strategy = self._resolve_strategy(signal)
         try:
+            strategy = self._resolve_strategy(signal)
             market_open = is_market_open(signal.market)
-        except Exception as exc:
-            raise PreSubmissionError("Market availability lookup failed") from exc
-        if not market_open:
             can_submit_off_hours = (
-                self.trading_mode == "real" and is_off_hours_order_available(signal.market)
+                not market_open and self.trading_mode == "real"
+                and is_off_hours_order_available(signal.market)
             )
+        except Exception as exc:
+            raise PreSubmissionError("Strategy or market availability lookup failed") from exc
+        if not market_open:
             if can_submit_off_hours:
                 logger.info(
                     "Submitting real-mode off-hours %s %s(%s) on %s via broker-supported order window",
@@ -853,10 +857,10 @@ class TradeDispatcher:
 
         identity = None
         if account is None:
-            identity, aliases = self._execution_claim(
-                signal, self._single_account_execution_selector(signal)
-            )
             try:
+                identity, aliases = self._execution_claim(
+                    signal, self._single_account_execution_selector(signal)
+                )
                 claimed, previous_status = await asyncio.to_thread(
                     self.execution_ledger.claim, identity, aliases=aliases
                 )

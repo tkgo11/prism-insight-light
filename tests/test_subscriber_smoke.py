@@ -742,3 +742,91 @@ def test_execution_safety_failure_nacks_and_releases_claim(monkeypatch, tmp_path
     from trading.schema import parse_signal_bytes
     identity, aliases = execution_identities(parse_signal_bytes(message.data).raw, "vps:test:01")
     assert dispatcher.execution_ledger.claim(identity, aliases=aliases) == (True, None)
+
+
+@pytest.mark.parametrize("failure", ["busy", "off_hours", "strategy"])
+def test_presubmission_failure_releases_claim_and_nacks(monkeypatch, tmp_path, failure):
+    from trading.dispatch import BrokerWorkflowBusyError
+    from trading.execution_ledger import execution_identities
+    from trading.schema import parse_signal_bytes
+
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    data = b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}'
+    calls = []
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    def fail():
+        raise OSError("pre-submission infrastructure unavailable")
+
+    if failure == "busy":
+        async def busy(*args, **kwargs):
+            raise BrokerWorkflowBusyError("workflow lock timed out")
+        monkeypatch.setattr(dispatcher, "_dispatch_serialized", busy)
+    elif failure == "off_hours":
+        dispatcher.trading_mode = "real"
+        market_checks = iter([True, False])
+        monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: next(market_checks))
+        # The outer multi-account check succeeds; the inner check fails after claim.
+        checks = iter([True, None])
+        def off_hours(market):
+            return True if next(checks) else fail()
+        monkeypatch.setattr("trading.dispatch.is_off_hours_order_available", off_hours)
+    else:
+        original = dispatcher._resolve_strategy
+        checks = iter([False, True])
+        def strategy(signal):
+            return fail() if next(checks) else original(signal)
+        monkeypatch.setattr(dispatcher, "_resolve_strategy", strategy)
+
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(data)
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert calls == []
+    identity, aliases = execution_identities(parse_signal_bytes(data).raw, "vps:test:01")
+    assert dispatcher.execution_ledger.claim(identity, aliases=aliases) == (True, None)
+
+
+@pytest.mark.parametrize("lock_kind", ["in_process", "cross_process"])
+def test_workflow_lock_timeout_nacks_before_any_claim(monkeypatch, tmp_path, lock_kind):
+    from trading import dispatch as dispatch_module
+
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    claims = []
+    monkeypatch.setattr(dispatcher.execution_ledger, "claim", lambda *a, **kw: claims.append(True))
+    monkeypatch.setattr(dispatch_module, "BROKER_WORKFLOW_LOCK_TIMEOUT_SECONDS", 0)
+    if lock_kind == "in_process":
+        class BusyLock:
+            def acquire(self, **kwargs):
+                return False
+        monkeypatch.setattr(dispatch_module, "_BROKER_EXECUTION_LOCK", BusyLock())
+    else:
+        class BusyFileLock:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                raise TimeoutError("busy")
+        monkeypatch.setattr(dispatch_module, "FileLock", BusyFileLock)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert claims == []
+
+
+
+def test_uncertain_queue_admission_is_acknowledged(monkeypatch, tmp_path):
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    enqueue = dispatcher.queue.enqueue
+
+    def save_then_fail(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise OSError("queue durability confirmation failed")
+
+    monkeypatch.setattr(dispatcher.queue, "enqueue", save_then_fail)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.acked and not message.nacked
+    assert dispatcher.queue.pending_count() == 1
