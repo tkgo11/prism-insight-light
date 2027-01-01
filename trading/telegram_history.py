@@ -28,13 +28,19 @@ def history_settings() -> tuple[int, str, Path]:
             "Authenticated Telegram history requires TELEGRAM_API_ID, TELEGRAM_API_HASH, "
             "and TELEGRAM_SESSION_PATH. Run python -m trading.telegram_login locally first."
         )
+    if not re.fullmatch(r"[0-9]+", values[0]):
+        raise TelegramFetchError("TELEGRAM_API_ID must be a positive integer")
     try:
         api_id = int(values[0])
     except ValueError:
         raise TelegramFetchError("TELEGRAM_API_ID must be a positive integer") from None
-    if api_id <= 0:
+    if api_id <= 0 or api_id > 2**31 - 1:
         raise TelegramFetchError("TELEGRAM_API_ID must be a positive integer")
     path = Path(values[2]).expanduser()
+    if ".." in path.parts:
+        raise TelegramFetchError("TELEGRAM_SESSION_PATH must not contain parent traversal")
+    if any(part.is_symlink() for part in (path, *path.parents)):
+        raise TelegramFetchError("TELEGRAM_SESSION_PATH must not contain symlinks")
     if path.suffix != ".session":
         raise TelegramFetchError("TELEGRAM_SESSION_PATH must end in .session")
     return api_id, values[1], path
@@ -46,23 +52,34 @@ def fetch_authenticated_history(channel: str, *, limit: int, timeout: float) -> 
         raise TelegramFetchError(
             "Telegram session is missing. Run python -m trading.telegram_login locally first."
         )
-    handle = normalize_channel_handle(channel)
-    if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", handle):
+    try:
+        handle = normalize_channel_handle(channel)
+    except (ValueError, TypeError):
+        raise TelegramFetchError("Authenticated history requires a public channel username") from None
+    if (
+        handle.casefold() in {"joinchat", "addstickers", "share", "proxy", "socks", "login"}
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{4,31}", handle)
+    ):
         raise TelegramFetchError("Authenticated history requires a public channel username")
     try:
-        session = StringSession(path.read_text(encoding="utf-8").strip())
+        session_string = path.read_text(encoding="utf-8").strip()
+        if not session_string:
+            raise TelegramFetchError(
+                "Telegram session is empty. Run python -m trading.telegram_login locally first."
+            )
+        session = StringSession(session_string)
         return asyncio.run(asyncio.wait_for(
             _read_history(handle, api_id, api_hash, session, limit=limit, timeout=timeout),
             timeout=timeout,
         ))
     except TelegramFetchError:
         raise
-    except Exception as exc:
+    except Exception:
         # API exceptions can include phone numbers, session paths, or credentials.
         raise TelegramFetchError(
             "Authenticated Telegram history could not be read. Check account access, "
             "session authorization, network connectivity, and Telegram rate limits."
-        ) from exc
+        ) from None
 
 
 async def _read_history(
