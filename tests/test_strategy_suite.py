@@ -408,11 +408,27 @@ async def test_risk_bracket_valid_cap_and_upstream_fraction_still_execute(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_risk_bracket_falls_back_when_stop_is_not_usable(tmp_path):
+@pytest.mark.parametrize("stop_loss", [100, 101])
+async def test_risk_bracket_rejects_stop_at_or_above_entry(tmp_path, stop_loss):
     config = RiskBracketStrategyConfig.from_mapping({"name": "risk_bracket", "risk_amount_usd": 25})
     strategy = RiskBracketStrategy(config=config)
     strategy.metadata_path = tmp_path / "risk.json"
-    signal = parse_signal_payload({"type": "BUY", "ticker": "AAPL", "market": "US", "price": 100, "stop_loss": 101})
+    signal = parse_signal_payload({"type": "BUY", "ticker": "AAPL", "market": "US", "price": 100, "stop_loss": stop_loss})
+
+    result = await strategy.execute(signal, trading_mode="demo")
+
+    assert result.status == "rejected"
+    assert "stop_loss" in result.message
+    assert FakeUSTrader.calls == []
+    assert not strategy.metadata_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_risk_bracket_falls_back_when_optional_stop_is_missing(tmp_path):
+    config = RiskBracketStrategyConfig.from_mapping({"name": "risk_bracket", "risk_amount_usd": 25, "require_stop_loss": False})
+    strategy = RiskBracketStrategy(config=config)
+    strategy.metadata_path = tmp_path / "risk.json"
+    signal = parse_signal_payload({"type": "BUY", "ticker": "AAPL", "market": "US", "price": 100})
 
     result = await strategy.execute(signal, trading_mode="demo")
 
