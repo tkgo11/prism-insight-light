@@ -344,3 +344,56 @@ def test_explicitly_empty_multi_account_target_set_stays_empty(monkeypatch, tmp_
     eligible, skipped = dispatcher.multi_account_dispatcher._eligible_accounts(signal, [])
     assert eligible == []
     assert skipped == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_stage", ["claim", "safety"])
+async def test_partial_buy_records_stop_loss_before_later_failure(monkeypatch, tmp_path, failure_stage):
+    from trading.dispatch import PreSubmissionError
+    from trading.execution_ledger import execution_identities
+    from trading.stop_loss_watcher import StopLossTracker
+
+    accounts = [account("KR-A", "11111111"), account("KR-B", "22222222")]
+    monkeypatch.setattr("trading.dispatch.ka.get_configured_accounts", lambda **kwargs: accounts)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    dispatcher = make_dispatcher(monkeypatch, tmp_path)
+    dispatcher.stop_loss_tracker = StopLossTracker(tmp_path / "positions.json")
+    signal = parse_signal_payload({
+        "type": "BUY", "ticker": "005930", "market": "KR",
+        "price": 82000, "stop_loss": 78000,
+    })
+    calls = []
+    original_dispatch = dispatcher._dispatch_serialized
+    original_claim = dispatcher.execution_ledger.claim
+
+    async def execute(signal, *, account=None):
+        calls.append(account["name"])
+        return DispatchResult("executed", "accepted", signal.signal_type, signal.market)
+
+    async def dispatch_leg(signal, **kwargs):
+        if failure_stage == "safety" and kwargs["account"]["name"] == "KR-B":
+            raise PreSubmissionError("safety unavailable")
+        return await original_dispatch(signal, **kwargs)
+
+    def claim(identity, **kwargs):
+        if failure_stage == "claim" and calls:
+            raise OSError("ledger unavailable")
+        return original_claim(identity, **kwargs)
+
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    monkeypatch.setattr(dispatcher, "_dispatch_serialized", dispatch_leg)
+    monkeypatch.setattr(dispatcher.execution_ledger, "claim", claim)
+    error_type, message = (
+        (OSError, "ledger unavailable") if failure_stage == "claim"
+        else (RuntimeError, "Earlier account may have submitted")
+    )
+    with pytest.raises(error_type, match=message):
+        await dispatcher.dispatch(signal)
+
+    position = dispatcher.stop_loss_tracker.get_position("KR", "005930")
+    assert position is not None
+    assert position["stop_loss"] == 78000
+    assert position["entry_price"] == 82000
+    assert calls == ["KR-A"]
+    identity, aliases = execution_identities(signal.raw, accounts[0]["account_key"])
+    assert original_claim(identity, aliases=aliases) == (False, "executed")
