@@ -25,7 +25,7 @@ ROOT = Path(__file__).parent
 load_dotenv(ROOT / ".env")
 
 from trading.config_paths import DEFAULT_TELEGRAM_SEEN_POSTS_PATH, runtime_file_path  # noqa: E402 - config env must load first
-from trading.dispatch import TradeDispatcher  # noqa: E402 - config env must load first
+from trading.dispatch import PreSubmissionError, TradeDispatcher  # noqa: E402 - config env must load first
 from trading.market_hours import KST  # noqa: E402 - config env must load first
 from trading.off_hours_queue import QueueCapacityError, default_queue_path  # noqa: E402
 from trading.schema import SignalValidationError, parse_signal_bytes  # noqa: E402
@@ -724,6 +724,7 @@ def _handle_message(
     acknowledge = True
     redelivery_reason = "durable off-hours queue capacity is exhausted"
     gate = safety_gate or getattr(dispatcher, "signal_gate", None) or SignalSafetyGate()
+    dispatch_started = False
     try:
         signal = parse_signal_bytes(message.data)
 
@@ -774,6 +775,7 @@ def _handle_message(
             signal.price,
             context,
         )
+        dispatch_started = True
         result = asyncio.run(dispatcher.dispatch(signal))
         active_logger.info(
             "Handled %s %s(%s) -> %s: %s (%s)",
@@ -824,8 +826,17 @@ def _handle_message(
             context,
             exc,
         )
-    except Exception as exc:  # noqa: BLE001 - safe ack avoids duplicate trading
-        active_logger.exception("Acknowledging processing failure (%s): %s", context, exc)
+    except PreSubmissionError as exc:
+        acknowledge = False
+        redelivery_reason = "pre-submission infrastructure failed"
+        active_logger.exception("Releasing pre-submission failure for redelivery (%s): %s", context, exc)
+    except Exception as exc:  # noqa: BLE001 - unknown dispatch outcomes must not be retried
+        if not dispatch_started:
+            acknowledge = False
+            redelivery_reason = "receipt processing failed before dispatch"
+            active_logger.exception("Releasing receipt failure for redelivery (%s): %s", context, exc)
+        else:
+            active_logger.exception("Acknowledging unknown processing failure (%s): %s", context, exc)
     finally:
         if acknowledge:
             message.ack()

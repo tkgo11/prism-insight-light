@@ -75,7 +75,11 @@ _BROKER_EXECUTION_FILE_LOCK = (
 BROKER_WORKFLOW_LOCK_TIMEOUT_SECONDS = 60.0
 
 
-class BrokerWorkflowBusyError(TimeoutError):
+class PreSubmissionError(RuntimeError):
+    """A dispatch step failed before this execution could reach the broker."""
+
+
+class BrokerWorkflowBusyError(PreSubmissionError, TimeoutError):
     """Raised when the broker serialization lock stays busy past the deadline."""
 
 
@@ -94,14 +98,16 @@ async def _serialized_broker_workflow():
     process_lock = None
     try:
         while process_lock is None:
-            candidate = FileLock(_broker_execution_lock_path(), timeout=0)
             try:
+                candidate = FileLock(_broker_execution_lock_path(), timeout=0)
                 candidate.__enter__()
                 process_lock = candidate
             except TimeoutError:
                 if time.monotonic() >= deadline:
                     raise BrokerWorkflowBusyError("cross-process broker execution lock is busy")
                 await asyncio.sleep(0.05)
+            except Exception as exc:
+                raise PreSubmissionError("Broker workflow lock acquisition failed") from exc
         yield
     finally:
         try:
@@ -344,7 +350,10 @@ class MultiAccountTradeDispatcher:
                 event_kwargs["queued_context"] = queued_context
             return await self.dispatcher._dispatch_serialized(signal, **event_kwargs)
 
-        accounts, results = self._eligible_accounts(signal, requested_ids)
+        try:
+            accounts, results = self._eligible_accounts(signal, requested_ids)
+        except Exception as exc:
+            raise PreSubmissionError("Account lookup failed") from exc
         if not accounts:
             return self._aggregate(signal, results)
 
@@ -365,18 +374,21 @@ class MultiAccountTradeDispatcher:
                 )
             return self._aggregate(signal, results)
 
-        context = {
-            "version": 3,
-            "multi_account": True,
-            "trading_mode": self.dispatcher.trading_mode,
-            "account_ids": [_account_id(account["account_key"]) for account in accounts],
-            "strategy": self.dispatcher._queue_strategy_name(signal),
-        }
-        market_open = is_market_open(signal.market)
-        can_submit_off_hours = (
-            self.dispatcher.trading_mode == "real"
-            and is_off_hours_order_available(signal.market)
-        )
+        try:
+            context = {
+                "version": 3,
+                "multi_account": True,
+                "trading_mode": self.dispatcher.trading_mode,
+                "account_ids": [_account_id(account["account_key"]) for account in accounts],
+                "strategy": self.dispatcher._queue_strategy_name(signal),
+            }
+            market_open = is_market_open(signal.market)
+            can_submit_off_hours = (
+                self.dispatcher.trading_mode == "real"
+                and is_off_hours_order_available(signal.market)
+            )
+        except Exception as exc:
+            raise PreSubmissionError("Market availability lookup failed") from exc
         if not market_open and not can_submit_off_hours:
             if allow_queue:
                 queued = self.dispatcher.queue.enqueue(signal, context)
@@ -412,77 +424,121 @@ class MultiAccountTradeDispatcher:
                 return self.dispatcher._queued_delivery_result(signal, existing)
 
         # Queue retries must use a stable identity even when live dedupe is disabled.
-        for account in accounts:
-            account_id = _account_id(account["account_key"])
-            if queued_context is not None:
-                identity, aliases = execution_identities(signal.raw, account["account_key"])
-            else:
-                identity, aliases = self.dispatcher._execution_claim(signal, account["account_key"])
-            claimed, previous_status = await asyncio.to_thread(
-                self.ledger.claim, identity, aliases=aliases
-            )
-            if not claimed:
-                results.append(
-                    AccountDispatchResult(
-                        account=account["name"], account_id=account_id, status="skipped",
-                        message=f"Duplicate signal/account execution suppressed (previous status: {previous_status})",
-                        previous_status=previous_status,
+        submission_may_have_started = False
+        completed: list[AccountDispatchResult] = []
+        try:
+            for account in accounts:
+                try:
+                    account_id = _account_id(account["account_key"])
+                    if queued_context is not None:
+                        identity, aliases = execution_identities(signal.raw, account["account_key"])
+                    else:
+                        identity, aliases = self.dispatcher._execution_claim(signal, account["account_key"])
+                    claimed, previous_status = await asyncio.to_thread(
+                        self.ledger.claim, identity, aliases=aliases
                     )
-                )
-                self.dispatcher.signal_gate.audit_record(
-                    signal=signal, reason=REASON_DUPLICATE,
-                    detail=f"Duplicate execution suppressed for account {account['name']} (previous status: {previous_status})",
-                    path="multi_account_dispatch",
-                )
-                logger.warning(
-                    "[Account: %s] suppressed duplicate automatic %s %s(%s)",
-                    account["name"], signal.signal_type, signal.company_name, signal.ticker,
-                )
-                continue
-            try:
-                serialized_kwargs: dict[str, Any] = {"allow_queue": False, "account": account}
-                if queued_context is not None:
-                    serialized_kwargs["queued_context"] = queued_context
-                result = await self.dispatcher._dispatch_serialized(
-                    signal, **serialized_kwargs
-                )
-                if result.status == "deferred":
-                    await asyncio.to_thread(self.ledger.release, identity)
-                else:
-                    await asyncio.to_thread(self.ledger.finalize, identity, result.status)
-                results.append(
-                    AccountDispatchResult(
-                        account=account["name"],
-                        account_id=account_id,
-                        status=result.status,
-                        message=result.message,
-                        order_id=result.order_no,
+                except Exception as exc:
+                    # A prior account may already have submitted an order.
+                    if submission_may_have_started:
+                        raise
+                    raise PreSubmissionError("Execution ledger claim failed") from exc
+                if not claimed:
+                    results.append(
+                        AccountDispatchResult(
+                            account=account["name"], account_id=account_id, status="skipped",
+                            message=f"Duplicate signal/account execution suppressed (previous status: {previous_status})",
+                            previous_status=previous_status,
+                        )
                     )
-                )
-                logger.info(
-                    "[Account: %s] automatic %s %s(%s) -> %s: %s",
-                    account["name"], signal.signal_type, signal.company_name, signal.ticker,
-                    result.status, result.message,
-                )
-            except asyncio.CancelledError:
-                self.ledger.finalize(identity, "unknown")
-                raise
-            except Exception as exc:  # noqa: BLE001 - each account is an isolated boundary
-                error_message = f"{type(exc).__name__}: {str(exc)[:512]}"
-                self.ledger.finalize(identity, "unknown")
-                results.append(
-                    AccountDispatchResult(
-                        account=account["name"],
-                        account_id=account_id,
-                        status="unknown",
-                        message="Account execution outcome is unknown; automatic retry suppressed",
-                        error=error_message,
+                    self.dispatcher.signal_gate.audit_record(
+                        signal=signal, reason=REASON_DUPLICATE,
+                        detail=f"Duplicate execution suppressed for account {account['name']} (previous status: {previous_status})",
+                        path="multi_account_dispatch",
                     )
-                )
-                logger.exception(
-                    "[Account: %s] automatic %s %s(%s) outcome unknown",
-                    account["name"], signal.signal_type, signal.company_name, signal.ticker,
-                )
+                    logger.warning(
+                        "[Account: %s] suppressed duplicate automatic %s %s(%s)",
+                        account["name"], signal.signal_type, signal.company_name, signal.ticker,
+                    )
+                    continue
+                try:
+                    serialized_kwargs: dict[str, Any] = {"allow_queue": False, "account": account}
+                    if queued_context is not None:
+                        serialized_kwargs["queued_context"] = queued_context
+                    prior_submission = submission_may_have_started
+                    submission_may_have_started = True
+                    result = await self.dispatcher._dispatch_serialized(
+                        signal, **serialized_kwargs
+                    )
+                    if result.status == "executed":
+                        completed.append(AccountDispatchResult(
+                            account=account["name"], account_id=account_id,
+                            status=result.status, message=result.message, order_id=result.order_no,
+                        ))
+                    if result.status == "deferred":
+                        await asyncio.to_thread(self.ledger.release, identity)
+                    else:
+                        await asyncio.to_thread(self.ledger.finalize, identity, result.status)
+                    results.append(
+                        AccountDispatchResult(
+                            account=account["name"],
+                            account_id=account_id,
+                            status=result.status,
+                            message=result.message,
+                            order_id=result.order_no,
+                        )
+                    )
+                    logger.info(
+                        "[Account: %s] automatic %s %s(%s) -> %s: %s",
+                        account["name"], signal.signal_type, signal.company_name, signal.ticker,
+                        result.status, result.message,
+                    )
+                except PreSubmissionError:
+                    # This account has not submitted, but a prior account may have.
+                    # Keep the claim if releasing it fails, and ACK that uncertainty.
+                    try:
+                        await asyncio.to_thread(self.ledger.release, identity)
+                    except Exception as exc:
+                        raise RuntimeError("Could not release pre-submission claim") from exc
+                    if prior_submission:
+                        raise RuntimeError("Earlier account may have submitted")
+                    raise
+                except asyncio.CancelledError:
+                    self.ledger.finalize(identity, "unknown")
+                    raise
+                except Exception as exc:  # noqa: BLE001 - each account is an isolated boundary
+                    error_message = f"{type(exc).__name__}: {str(exc)[:512]}"
+                    self.ledger.finalize(identity, "unknown")
+                    results.append(
+                        AccountDispatchResult(
+                            account=account["name"],
+                            account_id=account_id,
+                            status="unknown",
+                            message="Account execution outcome is unknown; automatic retry suppressed",
+                            error=error_message,
+                        )
+                    )
+                    logger.exception(
+                        "[Account: %s] automatic %s %s(%s) outcome unknown",
+                        account["name"], signal.signal_type, signal.company_name, signal.ticker,
+                    )
+        except Exception:
+            # The outer dispatcher cannot see partial results when a later leg
+            # fails. Protect any confirmed BUYs before preserving the failure's
+            # existing acknowledgement and ledger semantics. Do not treat a
+            # partial SELL as a complete multi-account exit.
+            if signal.signal_type == "BUY" and completed:
+                try:
+                    await asyncio.to_thread(
+                        self.dispatcher._update_stop_loss_tracking,
+                        signal,
+                        self._aggregate(signal, completed),
+                    )
+                except Exception:
+                    logger.critical(
+                        "Partial BUY stop-loss bookkeeping failed; manual position protection verification is required",
+                        exc_info=True,
+                    )
+            raise
         return self._aggregate(signal, results)
 
 
@@ -639,7 +695,10 @@ class TradeDispatcher:
         account: dict[str, Any] | None = None,
         queued_context: dict[str, Any] | None = None,
     ) -> DispatchResult:
-        event_strategy = self._resolve_event_strategy(signal)
+        try:
+            event_strategy = self._resolve_event_strategy(signal)
+        except Exception as exc:
+            raise PreSubmissionError("Event strategy resolution failed") from exc
         if signal.is_event:
             if event_strategy is not None:
                 # Strategies perform blocking broker/file I/O internally; run
@@ -656,12 +715,16 @@ class TradeDispatcher:
             logger.info("Ignoring EVENT signal for %s(%s)", signal.company_name, signal.ticker)
             return DispatchResult("acknowledged", "Event signal acknowledged", signal.signal_type, signal.market)
 
-        strategy = self._resolve_strategy(signal)
-        market_open = is_market_open(signal.market)
-        if not market_open:
+        try:
+            strategy = self._resolve_strategy(signal)
+            market_open = is_market_open(signal.market)
             can_submit_off_hours = (
-                self.trading_mode == "real" and is_off_hours_order_available(signal.market)
+                not market_open and self.trading_mode == "real"
+                and is_off_hours_order_available(signal.market)
             )
+        except Exception as exc:
+            raise PreSubmissionError("Strategy or market availability lookup failed") from exc
+        if not market_open:
             if can_submit_off_hours:
                 logger.info(
                     "Submitting real-mode off-hours %s %s(%s) on %s via broker-supported order window",
@@ -701,12 +764,15 @@ class TradeDispatcher:
         # TTLs) and re-check the signal price against a fresh KIS quote
         # immediately before any order can be submitted.  The gate performs
         # blocking broker/file I/O, so run it off the event loop.
-        safety_decision = await asyncio.to_thread(
-            self.signal_gate.evaluate_execution,
-            signal,
-            queued=queued_context is not None,
-            enqueued_at=(queued_context or {}).get("enqueued_at"),
-        )
+        try:
+            safety_decision = await asyncio.to_thread(
+                self.signal_gate.evaluate_execution,
+                signal,
+                queued=queued_context is not None,
+                enqueued_at=(queued_context or {}).get("enqueued_at"),
+            )
+        except Exception as exc:
+            raise PreSubmissionError("Execution safety evaluation failed") from exc
         if safety_decision.outcome == OUTCOME_REJECT:
             logger.warning(
                 "Rejected %s %s(%s) before broker submission [%s]: %s",
@@ -791,12 +857,15 @@ class TradeDispatcher:
 
         identity = None
         if account is None:
-            identity, aliases = self._execution_claim(
-                signal, self._single_account_execution_selector(signal)
-            )
-            claimed, previous_status = await asyncio.to_thread(
-                self.execution_ledger.claim, identity, aliases=aliases
-            )
+            try:
+                identity, aliases = self._execution_claim(
+                    signal, self._single_account_execution_selector(signal)
+                )
+                claimed, previous_status = await asyncio.to_thread(
+                    self.execution_ledger.claim, identity, aliases=aliases
+                )
+            except Exception as exc:
+                raise PreSubmissionError("Execution ledger claim failed") from exc
             if not claimed:
                 self.signal_gate.audit_record(
                     signal=signal,

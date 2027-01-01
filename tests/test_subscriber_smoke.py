@@ -700,3 +700,229 @@ def test_main_shutdown_completes_when_streaming_pull_future_is_cancelled(monkeyp
     assert "client-close" in shutdown_order
     assert stopped == [True]
     assert closed == [True]
+
+
+def _live_multi_dispatcher(monkeypatch, tmp_path, *, dedupe=True, accounts=None):
+    from trading.dispatch import TradeDispatcher
+
+    accounts = accounts or [{
+        "name": "test", "account_key": "vps:test:01", "enabled": True,
+    }]
+    monkeypatch.setattr(TradeDispatcher, "_load_runtime_config", staticmethod(
+        lambda: {"multi_account_trading": {"enabled": True}}
+    ))
+    monkeypatch.setattr("trading.dispatch.ka.get_configured_accounts", lambda **kwargs: accounts)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: True)
+    return TradeDispatcher(
+        trading_mode="demo", queue_path=tmp_path / "queue.json",
+        execution_ledger_path=tmp_path / "ledger.json", execution_dedupe=dedupe,
+        strategy_config={"name": ""},
+    )
+
+
+def test_claim_failure_nacks_without_broker_submission(monkeypatch, tmp_path):
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    calls = []
+
+    def fail_claim(*args, **kwargs):
+        raise OSError("ledger unavailable")
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    monkeypatch.setattr(dispatcher.execution_ledger, "claim", fail_claim)
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert calls == []
+
+
+def test_ambiguous_broker_failure_acknowledged_and_redelivery_suppressed(monkeypatch, tmp_path):
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    calls = []
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+        raise TimeoutError("broker response lost")
+
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    data = b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}'
+    first, retry = FakeMessage(data), FakeMessage(data)
+    subscriber._handle_message(first, dispatcher)
+    subscriber._handle_message(retry, dispatcher)
+    assert first.acked and not first.nacked
+    assert retry.acked and not retry.nacked
+    assert len(calls) == 1
+
+
+def test_persisted_in_progress_claim_suppresses_redelivery(monkeypatch, tmp_path):
+    from trading.execution_ledger import ExecutionLedger, execution_identities
+    from trading.schema import parse_signal_bytes
+
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    data = b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}'
+    identity, aliases = execution_identities(parse_signal_bytes(data).raw, "vps:test:01")
+    assert ExecutionLedger(tmp_path / "ledger.json").claim(identity, aliases=aliases) == (True, None)
+    calls = []
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(data)
+    subscriber._handle_message(message, dispatcher)
+    assert message.acked and not message.nacked
+    assert calls == []
+
+
+@pytest.mark.parametrize("dedupe,expect_nack", [(True, False), (False, False)])
+def test_later_claim_failure_respects_prior_submission(monkeypatch, tmp_path, dedupe, expect_nack):
+    from trading.dispatch import DispatchResult
+
+    accounts = [
+        {"name": "a", "account_key": "vps:a:01"},
+        {"name": "b", "account_key": "vps:b:01"},
+    ]
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path, dedupe=dedupe, accounts=accounts)
+    claim = dispatcher.execution_ledger.claim
+    calls = []
+
+    def fail_second(identity, **kwargs):
+        if calls:
+            raise OSError("ledger unavailable")
+        return claim(identity, **kwargs)
+
+    async def execute(signal, *, account=None):
+        calls.append(account["name"])
+        return DispatchResult("executed", "ok", signal.signal_type, signal.market)
+
+    monkeypatch.setattr(dispatcher.execution_ledger, "claim", fail_second)
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert calls == ["a"]
+    assert message.nacked is expect_nack
+    assert message.acked is (not expect_nack)
+
+
+def test_receipt_infrastructure_failure_nacks_before_dispatch():
+    class BrokenGate:
+        def evaluate_received(self, *args, **kwargs):
+            raise OSError("safety service unavailable")
+
+    dispatcher = FakeDispatcher()
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher, safety_gate=BrokenGate())
+    assert message.nacked and not message.acked
+    assert dispatcher.signals == []
+
+
+def test_execution_safety_failure_nacks_and_releases_claim(monkeypatch, tmp_path):
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    calls = []
+
+    def fail_safety(*args, **kwargs):
+        raise OSError("quote service unavailable")
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    monkeypatch.setattr(dispatcher.signal_gate, "evaluate_execution", fail_safety)
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert calls == []
+    from trading.execution_ledger import execution_identities
+    from trading.schema import parse_signal_bytes
+    identity, aliases = execution_identities(parse_signal_bytes(message.data).raw, "vps:test:01")
+    assert dispatcher.execution_ledger.claim(identity, aliases=aliases) == (True, None)
+
+
+@pytest.mark.parametrize("failure", ["busy", "off_hours", "strategy"])
+def test_presubmission_failure_releases_claim_and_nacks(monkeypatch, tmp_path, failure):
+    from trading.dispatch import BrokerWorkflowBusyError
+    from trading.execution_ledger import execution_identities
+    from trading.schema import parse_signal_bytes
+
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    data = b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}'
+    calls = []
+
+    async def execute(*args, **kwargs):
+        calls.append(True)
+
+    def fail():
+        raise OSError("pre-submission infrastructure unavailable")
+
+    if failure == "busy":
+        async def busy(*args, **kwargs):
+            raise BrokerWorkflowBusyError("workflow lock timed out")
+        monkeypatch.setattr(dispatcher, "_dispatch_serialized", busy)
+    elif failure == "off_hours":
+        dispatcher.trading_mode = "real"
+        market_checks = iter([True, False])
+        monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: next(market_checks))
+        # The outer multi-account check succeeds; the inner check fails after claim.
+        checks = iter([True, None])
+        def off_hours(market):
+            return True if next(checks) else fail()
+        monkeypatch.setattr("trading.dispatch.is_off_hours_order_available", off_hours)
+    else:
+        original = dispatcher._resolve_strategy
+        checks = iter([False, True])
+        def strategy(signal):
+            return fail() if next(checks) else original(signal)
+        monkeypatch.setattr(dispatcher, "_resolve_strategy", strategy)
+
+    monkeypatch.setattr(dispatcher, "_execute_legacy_trade", execute)
+    message = FakeMessage(data)
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert calls == []
+    identity, aliases = execution_identities(parse_signal_bytes(data).raw, "vps:test:01")
+    assert dispatcher.execution_ledger.claim(identity, aliases=aliases) == (True, None)
+
+
+@pytest.mark.parametrize("lock_kind", ["in_process", "cross_process"])
+def test_workflow_lock_timeout_nacks_before_any_claim(monkeypatch, tmp_path, lock_kind):
+    from trading import dispatch as dispatch_module
+
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    claims = []
+    monkeypatch.setattr(dispatcher.execution_ledger, "claim", lambda *a, **kw: claims.append(True))
+    monkeypatch.setattr(dispatch_module, "BROKER_WORKFLOW_LOCK_TIMEOUT_SECONDS", 0)
+    if lock_kind == "in_process":
+        class BusyLock:
+            def acquire(self, **kwargs):
+                return False
+        monkeypatch.setattr(dispatch_module, "_BROKER_EXECUTION_LOCK", BusyLock())
+    else:
+        class BusyFileLock:
+            def __init__(self, *args, **kwargs):
+                pass
+            def __enter__(self):
+                raise TimeoutError("busy")
+        monkeypatch.setattr(dispatch_module, "FileLock", BusyFileLock)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.nacked and not message.acked
+    assert claims == []
+
+
+
+def test_uncertain_queue_admission_is_acknowledged(monkeypatch, tmp_path):
+    dispatcher = _live_multi_dispatcher(monkeypatch, tmp_path)
+    monkeypatch.setattr("trading.dispatch.is_market_open", lambda market: False)
+    enqueue = dispatcher.queue.enqueue
+
+    def save_then_fail(*args, **kwargs):
+        enqueue(*args, **kwargs)
+        raise OSError("queue durability confirmation failed")
+
+    monkeypatch.setattr(dispatcher.queue, "enqueue", save_then_fail)
+    message = FakeMessage(b'{"type":"BUY","ticker":"005930","market":"KR","price":82000}')
+    subscriber._handle_message(message, dispatcher)
+    assert message.acked and not message.nacked
+    assert dispatcher.queue.pending_count() == 1
