@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -616,6 +617,72 @@ def test_stop_loss_watcher_failed_order_prevents_retrigger_storm(tmp_path):
         res2 = watcher.check_stop_loss_once()
         assert len(res2) == 0
         assert dispatcher.dispatch.call_count == 1
+
+
+@pytest.mark.parametrize("state", ["pending", "unknown", "unverified"])
+@pytest.mark.parametrize("armed_count", [0, 2])
+def test_unresolved_execution_does_not_block_other_positions(
+    tmp_path, monkeypatch, caplog, state, armed_count
+):
+    path = tmp_path / "positions.json"
+    tracker = StopLossTracker(path)
+    tracker.record_position("KR", "111111", 90, entry_price=100)
+    for ticker in ("222222", "333333")[:armed_count]:
+        tracker.record_position("KR", ticker, 90, entry_price=100)
+
+    unresolved = tracker.claim_sell(
+        "KR", "111111", tracker.get_position("KR", "111111"),
+        threading.Event(),
+    )
+    if state == "unknown":
+        tracker.record_sell_result("KR", "111111", unresolved, [], accepted=False)
+    elif state == "unverified":
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["KR:111111"]["execution"]["status"] = "corrupt"
+        path.write_text(json.dumps(data), encoding="utf-8")
+    before = tracker.get_position("KR", "111111")
+
+    trader = MagicMock()
+    trader.get_current_price.return_value = _quote(80)
+    trader.get_holding_quantity.return_value = 10
+    dispatcher = MagicMock()
+    dispatcher.dispatch = AsyncMock(return_value=DispatchResult(
+        "executed", "accepted", "SELL", "KR", order_no="order-1"
+    ))
+    watcher = StopLossWatcher(
+        dispatcher, StopLossWatcherConfig(enabled=True, request_interval_seconds=0, storage_path=path),
+        tracker=tracker,
+    )
+    watcher._get_trader = MagicMock(return_value=trader)
+    monkeypatch.setattr("trading.stop_loss_watcher.is_market_open", lambda market: True)
+
+    results = watcher.check_stop_loss_once()
+
+    assert [result["ticker"] for result in results] == ["222222", "333333"][:armed_count]
+    assert [call.args[0] for call in trader.get_current_price.call_args_list] == ["222222", "333333"][:armed_count]
+    assert dispatcher.dispatch.call_count == armed_count
+    assert tracker.get_position("KR", "111111") == before
+    assert f"KR 111111 has unresolved execution state ({state})" in caplog.text
+    assert not watcher._stop_event.is_set()
+
+
+def test_all_unresolved_executions_are_reported(tmp_path, caplog):
+    path = tmp_path / "positions.json"
+    tracker = StopLossTracker(path)
+    for ticker in ("111111", "222222"):
+        tracker.record_position("KR", ticker, 90, entry_price=100)
+        tracker.claim_sell("KR", ticker, tracker.get_position("KR", ticker), threading.Event())
+    dispatcher = MagicMock()
+    dispatcher.dispatch = AsyncMock()
+    watcher = StopLossWatcher(dispatcher, StopLossWatcherConfig(enabled=True, storage_path=path), tracker=tracker)
+    watcher._get_trader = MagicMock()
+
+    assert watcher.check_stop_loss_once() == []
+    for ticker in ("111111", "222222"):
+        assert f"KR {ticker} has unresolved execution state (pending)" in caplog.text
+        assert tracker.get_position("KR", ticker)["execution"]["status"] == "pending"
+    watcher._get_trader.assert_not_called()
+    dispatcher.dispatch.assert_not_called()
 
 
 
